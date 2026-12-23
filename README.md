@@ -58,7 +58,7 @@
   zsh install.sh
   ```
   自动安装 `AI 额度.app` 到 `/Applications`（或 `~/Applications`）并启动，同时安装 Antigravity Plugin 与 Codex Plugin（支持 `--skip-app`、`--skip-antigravity`、`--skip-codex`、`--rebuild`、`--no-launch`）。
-- **Windows (PowerShell)**：
+- **Windows (PowerShell)**：先将 [Windows x64 发行 ZIP][windows-x64-download] 保存到项目的 `quota-meter/releases/` 目录，再运行：
   ```powershell
   .\Install.ps1
   ```
@@ -67,7 +67,7 @@
 ### 1. 单独运行「AI 额度」桌面端
 
 - **macOS**：打开 [quota-meter/build/AI 额度.app](quota-meter/build/AI%20%E9%A2%9D%E5%BA%A6.app) → 详见 [macOS 安装与使用说明](quota-meter/macos/README.md)
-- **Windows (x64)**：解压 [quota-meter/releases/AIQuotaMeter-win-x64.zip](quota-meter/releases/AIQuotaMeter-win-x64.zip) 后运行 `AIQuotaMeter.exe` → 详见 [Windows 安装与使用说明](quota-meter/windows/README.md)
+- **Windows (x64)**：解压 [AIQuotaMeter-win-x64.zip][windows-x64-download] 后运行 `AIQuotaMeter.exe`。详见 [Windows 安装与使用说明](quota-meter/windows/README.md)
 
 初次使用时按需连接数据源：
 - **Codex**：本机安装并登录 Codex CLI。
@@ -115,7 +115,7 @@ python3 agentbridge-kit/current/takeover.py path/to/handoff.md --target codex
 | ↳ [quota-meter/macos/](quota-meter/macos/README.md) | macOS 菜单栏应用源码（Swift）、`build.sh` 与 `AgentBridge/bridge.mjs` |
 | ↳ [quota-meter/windows/](quota-meter/windows/README.md) | Windows 托盘应用源码（.NET 10 / WinForms）、自检程序、`Publish.ps1` 与 AgentBridge 脚本 |
 | ↳ [quota-meter/build/](quota-meter/build/) | 本机构建输出（含 macOS `AI 额度.app`） |
-| ↳ [quota-meter/releases/](quota-meter/releases/) | Windows x64 自包含发行包（`AIQuotaMeter-win-x64.zip`） |
+| ↳ [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [Windows x64 自包含发行包][windows-x64-download] |
 | ↳ [quota-meter/docs/handoff/](quota-meter/docs/handoff/) | [macOS](quota-meter/docs/handoff/macos.md) 与 [Windows](quota-meter/docs/handoff/windows.md) 平台实现交接文档 |
 | [install.sh](install.sh) / [Install.ps1](Install.ps1) | 跨平台一键安装脚本：同时安装「AI 额度」桌面端、Antigravity Plugin（`anticx`）与 Codex Plugin（`anticx`） |
 | [antigravity-plugin/](antigravity-plugin/anticx/README.md) | 独立可分发的 Antigravity Plugin（`anticx`）源码（含 `plugin.json`、`rules/AGENTS.md`、`skills/anticx/`、`scripts/` 与 `install.sh`） |
@@ -137,3 +137,5 @@ python3 agentbridge-kit/current/takeover.py path/to/handoff.md --target codex
   ```powershell
   .\quota-meter\windows\Publish.ps1
   ```
+
+[windows-x64-download]: https://github.com/SamChowRock/anticx/releases/download/v1.0.0/AIQuotaMeter-win-x64.zip
