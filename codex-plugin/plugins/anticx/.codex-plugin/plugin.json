@@ -1,0 +1,23 @@
+{
+  "name": "anticx",
+  "version": "1.0.0",
+  "description": "AntiCX: Codex ↔ Antigravity symmetric collaboration, read-only cross-review, and <= 10% low-quota worktree handoff integrated with AI Quota Meter (AI 额度).",
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "AntiCX",
+    "shortDescription": "Codex ↔ Antigravity handoff",
+    "longDescription": "AntiCX coordinates Codex and Antigravity using models, reasoning effort, and the auto-orchestration toggle managed by AI Quota Meter (AI 额度), with <= 10% low-quota bidirectional worktree handoff.",
+    "developerName": "AntiCX",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Check AntiCX and AI Quota Meter status",
+      "Run a read-only Gemini second-opinion review before finalizing",
+      "Prepare handoff.md and transfer this worktree when quota reaches 10%"
+    ],
+    "logo": "./assets/logo.svg"
+  }
+}

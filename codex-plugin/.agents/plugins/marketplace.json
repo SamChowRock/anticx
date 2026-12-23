@@ -1,0 +1,20 @@
+{
+  "name": "anticx-local",
+  "interface": {
+    "displayName": "AntiCX"
+  },
+  "plugins": [
+    {
+      "name": "anticx",
+      "source": {
+        "source": "local",
+        "path": "./plugins/anticx"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

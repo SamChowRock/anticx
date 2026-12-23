@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="ab-grad" x1="20" y1="20" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% margin kept clear around the 102x102 inner frame -->
+  <rect x="13" y="13" width="102" height="102" rx="24" fill="url(#ab-grad)"/>
+  <!-- Bidirectional bridge arcs -->
+  <path d="M36 52C44 38 62 34 78 40L88 44" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
+  <path d="M81 32L92 45L76 50" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M92 76C84 90 66 94 50 88L40 84" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
+  <path d="M47 96L36 83L52 78" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Center quota node -->
+  <circle cx="64" cy="64" r="9" fill="#FFFFFF"/>
+</svg>

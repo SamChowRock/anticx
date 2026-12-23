@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "anticx-mcp": {
+      "command": "node",
+      "args": [
+        "/ABSOLUTE/PATH/TO/AgentBridge/bridge.mjs"
+      ]
+    }
+  }
+}

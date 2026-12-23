@@ -1,0 +1,91 @@
+---
+name: anticx
+description: AntiCX coordinator for Codex and Antigravity using models and quotas managed by AI Quota Meter, delegating read-only analysis or browser acceptance as needed, and handing off between Codex and Antigravity when eligible quota reaches 10 percent.
+---
+
+# AntiCX：Codex 与 Antigravity 协作开发
+
+本技能与菜单栏/托盘工具 **「AI 额度」（AI Quota Meter）** 配套使用。默认以当前所在的本地编程 Agent（**Codex** 或 **Antigravity**）作为主控与唯一写入方；模型与推理档位由「AI 额度」统一管理，不在技能中写死具体模型 ID，也不假设任何工具或脚本的固定安装路径。
+
+## 前置开关：检查「自动编排」是否开启
+
+在触发任何自动编排、跨 Agent 只读协作（调用 Gemini / Codex / Antigravity）、跨端浏览器验收或低额度接力之前，**必须先检查**「AI 额度」中的「自动编排」开关：
+
+- 开关文件位于系统用户数据目录下的 `AI Quota Meter/auto-orchestration`（macOS 为 `~/Library/Application Support/AI Quota Meter/auto-orchestration`，Windows 为 `%LOCALAPPDATA%\AI Quota Meter\auto-orchestration`），也可在 `QuotaMeter --check` 输出中查看 `AutoOrchestration: on|off`。
+- **仅当内容为 `on`（或 `true` / `1`）时**，才启用本技能的自动编排流程。
+- **开关为 `off`、文件不存在或为空时（默认关闭）**：**立即停止执行本技能，直接无视其他 Agent**——不要查询其他 Agent 的额度，不要调用 AgentBridge MCP（`ask_agy`、`ask_codex`、`dispatch_*`、`check_quota`）、`takeover.py`、`Start-Antigravity.ps1` 或其他 Agent 的无头 CLI，所有任务仅在当前主 Agent 内独立完成。
+
+## 环境自检与「AI 额度」安装引导
+
+当用户主动要求**检查 AntiCX / AI 额度状态**、**配置协作环境**，或**已开启自动编排 / 明确要求使用跨 Agent 协作但本机缺少「AI 额度」配置**时，运行内置自检脚本：
+
+```sh
+python3 <skill_dir>/scripts/check_quota_meter.py
+```
+
+- 该脚本以只读方式检查「AI 额度」桌面端是否已安装、`auto-orchestration` 开关状态、已保存的 Gemini / Antigravity 模型以及 `codex` / `agy` CLI 路径，输出 JSON 结果。
+- **若 `quota_meter_installed` 为 `false`**（未检测到 `AI 额度.app` 或 `AIQuotaMeter.exe`）：向用户明确说明本机尚未安装「AI 额度」桌面端，并按平台给出安装或构建引导：
+  - **macOS**：在仓库根目录运行 `zsh install.sh`（自动安装 `AI 额度.app` 至 `/Applications` 并更新两个插件；如需从源码重编可加 `--rebuild` 或运行 `zsh quota-meter/build.sh`）。
+  - **Windows (PowerShell)**：在仓库根目录运行 `.\Install.ps1`（自动解压安装 `AIQuotaMeter.exe` 并更新两个插件；或手动解压 `quota-meter\releases\AIQuotaMeter-win-x64.zip`）。
+- **若 `quota_meter_installed` 为 `true` 但 `auto_orchestration_enabled` 为 `false`**：提示用户可在「AI 额度」菜单栏/托盘面板顶部手动打开「自动编排」开关；未打开前仍仅由当前主 Agent 独立完成任务。
+
+## 识别当前主 Agent
+
+只将具备本地仓库读写与命令执行能力的 **Codex** 和 **Antigravity** 作为主 Agent（Gemini 仅作为按需调用的只读需求分析与复核角色，不作为主 Agent）：
+
+- **当前为 Codex**：Codex 是任务入口与主写入方。需求有歧义或需方案复核时调用 Gemini（只读）；需要页面交互验收时按条件调用 Antigravity 或本地测试；Codex 适用额度 ≤ 10% 时将写入权交接给 Antigravity。
+- **当前为 Antigravity**：Antigravity 是任务入口与主写入方。需求梳理、代码实现、测试和浏览器交互验收优先直接在当前 Antigravity 会话内完成，不反向套娃自调用 `agy`。需要独立交叉审查时可只读调用 Codex（或「AI 额度」中指定的不同 Gemini 模型）；当前模型组适用额度 ≤ 10% 时将写入权交接给 Codex。
+
+小改动直接由当前主 Agent 完成。同一任务、同一 worktree 同一时间始终只保留一个写入方。遵循项目规则、用户指定的范围与既有提交权限。
+
+## 动态定位工具与配置（不写死安装路径）
+
+- **CLI 可执行文件（`codex`、`agy`）**：优先从当前 `PATH`（`command -v` / `Get-Command`）或显式环境变量（`CODEX_BIN`、`AGY_BIN`）动态查找；未命中时再按平台常规安装位置回退（如 macOS 下 ChatGPT 内置 `codex`、Homebrew、`~/.local/bin`、`~/.gemini/antigravity-cli/bin`；Windows 下 `%LOCALAPPDATA%` 或全局 npm 目录）。
+- **「AI 额度」工具与用户数据目录**：
+  - 不假设 `AI 额度.app` 或 `AIQuotaMeter.exe` 的安装位置（macOS 如需调用其只读诊断 `--check` / `--models`，可通过系统 Bundle ID `local.agentbridge.quota-meter` 动态定位，不可达时直接查底层 CLI/MCP）。
+  - 模型偏好与开关文件位于操作系统标准用户数据目录的 `AI Quota Meter` 下（macOS 为 `~/Library/Application Support/AI Quota Meter/`，Windows 为 `%LOCALAPPDATA%\AI Quota Meter\`），与软件安装路径无关，包含 `auto-orchestration`（`on`/`off`）、`gemini-model` 和 `antigravity-model`。
+- **接力脚本（`takeover.py` / `Start-Antigravity.ps1`）**：本插件在技能同级 `scripts/` 目录已内置 `scripts/takeover.py` 与 `scripts/Start-Antigravity.ps1`；也可从当前工作区工具包或本机已配置的 AgentBridge 目录动态查找；若未安装脚本，直接按相同沙箱与模型参数调用已发现的 `agy` 或 `codex` CLI，或保留交接记录由用户在另一端续跑。
+
+## 模型与推理档位选择（对接「AI 额度」）
+
+优先级：**单次请求明确指定的模型 > 「AI 额度」保存的默认模型与档位 > 「按协作规则」动态选型**。绝不硬编码具体模型名称。
+
+- **Codex 模型**：「AI 额度 → Codex」已通过 `codex app-server` 将所选模型和推理档位写入用户级 Codex 配置。无论是 Codex 主会话，还是从 Antigravity 调用 `ask_codex` / `dispatch_codex` / `codex exec`，默认直接沿用该配置，无需额外传 `--model`。
+- **Gemini 只读协作模型**：读取 `AI Quota Meter/gemini-model`（已包含档位后缀；若已接入 `AgentBridge/bridge.mjs`，`AGENTBRIDGE_MODEL_AGY` 也会实时读取该文件）。调用前用 `agy models` 确认可用。
+- **Antigravity 执行 / 接力模型**：
+  - 当前已在 Antigravity 会话内工作时，直接使用当前会话模型。
+  - 从 Codex 发起 Antigravity 调用或接力时，读取 `AI Quota Meter/antigravity-model`（已包含档位后缀），用 `agy models` 与额度查询确认可用后执行。
+- **当「AI 额度」设为「按协作规则」（对应模型文件为空）时**：不要跳过协作，也不要写死固定型号；先运行 `agy models` 与 `agy usage --json`，从当前账号实际可用且有剩余额度的独立模型（排除 `orchestrator`）中动态选择（Gemini 角色选 `gemini-*` 模型，Antigravity 角色选可用执行模型），或不传 `--model` 使用 CLI 当前默认模型。若所选具体模型不可用或零额度，跳过该跨工具调用并留在当前主 Agent 继续，同时说明原因。
+
+## 检查额度并决定写入方
+
+较大任务开始时、上一阶段完成后进入下一段长工作前，以及收到限额提示时，检查**当前主 Agent** 的剩余额度：
+
+- **Codex 为主 Agent**：优先用 MCP `agentbridge.check_quota`（`agent: codex`）或已定位的 `QuotaMeter --check` 读取 5 小时与每周窗口的真实剩余百分比，取最紧张的窗口；无法读数时以客户端限额提示或用户给出的额度为准。
+- **Antigravity 为主 Agent**：用 `agy usage --json`（或 MCP `agentbridge.check_quota` `agent: agy` / `QuotaMeter --check`）读取当前所用模型组的剩余百分比或次数；无法读数时以客户端提示或用户给出的额度为准。
+- 未知额度不视为 0% 或 100%。同一轮出现相同配额错误即停止重复调用。默认只使用账号订阅内当期基础额度，付费 API 与超额积分（AI Credits）须经用户单独授权。
+
+决策规则：
+- **当前主 Agent 适用窗口剩余 > 10%**（且无低额度警告）：继续由当前主 Agent 写入，按需执行下方的只读协作与页面验收。
+- **当前主 Agent 任一适用窗口剩余 ≤ 10%**，且另一端主 Agent（Codex ↔ Antigravity）经核对仍有可用额度：在下一阶段或大范围改动开始前保存进度并移交写入权。
+- **两端均临界或另一端不可用**：先保存交接记录，在当前剩余额度内完成可验证收尾工作，留待额度刷新后续跑。
+
+## 只读协作与浏览器验收
+
+- **需求梳理与独立复核（不改变写入方）**：
+  - **Codex 为主 Agent**：需求含糊或需方案复核时，优先通过 AgentBridge MCP `ask_agy`（长任务用 `dispatch_agy` + `wait_run` / `check_run`）传入选定的 Gemini 模型、`permissions: read-only`、`subdelegation: false` 及任务摘要；未挂载 MCP 时可用无头命令 `agy -p "<摘要>" --mode plan --disable-slash-commands --model <gemini-model> --output-format json`。
+  - **Antigravity 为主 Agent**：常规需求分析直接在当前会话完成；需要独立第二意见或交叉代码审查时，可通过 MCP `ask_codex` / `dispatch_codex` 或无头命令 `codex exec --sandbox read-only "<审查要求>"` 调用 Codex（自动沿用「AI 额度」的 Codex 模型配置），也可按 `gemini-model` 只读调用不同的 Gemini 模型。
+- **浏览器交互验收**：
+  - **Antigravity 为主 Agent**：直接使用当前会话内置的浏览器能力或仓库端到端测试验收页面。
+  - **Codex 为主 Agent**：仅在已验证 `agy` CLI 能同时锁定主进程与浏览器子代理为所选模型时，才委托 Antigravity CLI 执行浏览器验收；否则由 Codex 可用的浏览器工具或仓库已有端到端测试执行，并可按需将收集到的证据交给所选 Gemini 模型复核。
+  - 预览不可访问、浏览器授权未完成或额度不足时，运行仓库已有自动化测试并如实标注实际验证方；只有真正执行了浏览器交互并拿到观察证据，才记为浏览器已验收。
+
+## 剩余 10% 或更少时的双向接力
+
+1. **停写并落盘交接记录**：结束当前阶段代码修改，在当前任务 worktree 内更新任务单或 `handoff.md`，写清绝对工作目录、分支、`HEAD`、未提交 diff 及归属、验收条件、复现命令、最后一次失败测试输出和已验证项。保留现有工作区改动。
+2. **复杂问题先只读梳理（按需）**：若跨模块行为未理清或复杂根因存疑，在进入代码写入前，可先用仍有额度的只读模型梳理调用链、根因证据、建议修改边界和验证步骤并写入交接记录。
+3. **启动另一端独立接管**：
+   - **Codex → Antigravity**：确认 `agy` 已登录且 `antigravity-model`（或「按协作规则」选出的模型组）有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py path/to/handoff.md --target agy`（Windows 可用 `<skill_dir>/scripts/Start-Antigravity.ps1`），在独立沙箱进程中继续实现并回写交接记录。
+   - **Antigravity → Codex**：确认 Codex CLI 可用且有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py path/to/handoff.md --target codex`（底层以 `codex exec --sandbox workspace-write --approve-for-me` 独立后台运行，自动沿用「AI 额度」写入的 Codex 默认模型与档位）。
+   - **沙箱受限兜底**：若当前宿主沙箱禁止拉起外部脱离进程，完整保存 `handoff.md` 后明确告知用户切到另一端按该交接记录继续。
+4. **单写互斥与接续**：接管进程运行期间，移交方暂停对该 worktree 的一切代码写入，仅在需要时读取结果日志汇总；确认接管进程结束后，先核对实际 Git 状态与交接记录再接续。
