@@ -1523,13 +1523,8 @@ def build_codex_command(
     if codex is None:
         parser.error("Codex CLI is unavailable")
 
-    cmd = [
-        str(codex),
-        "exec",
-        "--sandbox",
-        "workspace-write",
-        "--approve-for-me",
-    ]
+    # This flag selects both workspace-write and automatic approval review.
+    cmd = [str(codex), "exec", "--approve-for-me"]
     if resume_session_id:
         cmd.extend(["resume", resume_session_id])
     cmd.extend(["--json", "-o", str(last_message)])
