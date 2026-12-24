@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import SwiftUI
+import UserNotifications
 
 @main
 struct QuotaMeter {
@@ -12,6 +13,11 @@ struct QuotaMeter {
             }
             print("MenuBar: \(MenuBarEntry.entries(from: readings).map(\.menuBarText).joined(separator: " · "))")
             print("AutoOrchestration: \(AutoOrchestration.isEnabled() ? "on" : "off")")
+            let takeovers = TakeoverMonitor.read()
+            print("ActiveTakeovers: \(takeovers.filter(\.isActive).count)")
+            for item in takeovers {
+                print("  [\(item.state)] \(item.repoName) (\(item.directionLabel)) \(item.stateBadge)")
+            }
             for provider in Provider.allCases {
                 let result = readings[provider] ?? Reading()
                 print(provider.rawValue)
@@ -88,12 +94,79 @@ final class QuotaStore: ObservableObject {
     @Published private(set) var openingGemini = false
     @Published private(set) var autoOrchestration = AutoOrchestration.isEnabled()
     @Published private(set) var autoOrchestrationMessage: String?
+    @Published private(set) var takeovers: [TakeoverItem] = []
+    private var notifiedTakeoverIDs = Set<String>()
+    private var lastTakeoverMtime: Date?
+    private var requestedNotificationAuth = false
     var onUpdate: (() -> Void)?
+
+    init() {
+        let initial = TakeoverMonitor.read()
+        takeovers = initial
+        notifiedTakeoverIDs = Set(initial.filter(\.isTerminal).map(\.id))
+        lastTakeoverMtime = Self.feedModificationDate()
+    }
+
+    private static func feedModificationDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: TakeoverMonitor.feedURL.path))?[.modificationDate] as? Date
+    }
+
+    func pollTakeovers(allowNotifications: Bool = true) {
+        let currentMtime = Self.feedModificationDate()
+        let hasActive = takeovers.contains(where: \.isActive)
+        guard hasActive || currentMtime != lastTakeoverMtime else { return }
+        lastTakeoverMtime = currentMtime
+
+        let latest = TakeoverMonitor.read()
+        var newlyFinished: [TakeoverItem] = []
+        for item in latest where item.isTerminal {
+            if notifiedTakeoverIDs.insert(item.id).inserted {
+                newlyFinished.append(item)
+            }
+        }
+        if latest != takeovers {
+            takeovers = latest
+            onUpdate?()
+        }
+        if allowNotifications, !newlyFinished.isEmpty {
+            notifyTakeoverCompletions(newlyFinished)
+        }
+    }
+
+    func clearFinishedTakeovers() {
+        TakeoverMonitor.clearFinished()
+        lastTakeoverMtime = Self.feedModificationDate()
+        takeovers = TakeoverMonitor.read()
+        onUpdate?()
+    }
+
+    private func notifyTakeoverCompletions(_ items: [TakeoverItem]) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        if !requestedNotificationAuth {
+            requestedNotificationAuth = true
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        for item in items {
+            let content = UNMutableNotificationContent()
+            content.title = item.state == "completed" ? "AI 额度：后台接力已完成" : "AI 额度：后台接力异常结束"
+            let branchNote = item.branch.isEmpty ? "" : " (\(item.branch))"
+            content.body = "\(item.repoName)\(branchNote)：\(item.directionLabel) \(item.stateBadge)"
+            content.sound = .default
+            let request = UNNotificationRequest(
+                identifier: "anticx-takeover-\(item.id)",
+                content: content,
+                trigger: nil
+            )
+            center.add(request, withCompletionHandler: nil)
+        }
+    }
 
     func refresh() {
         guard !refreshing, !savingCodexModel else { return }
         refreshing = true
         autoOrchestration = AutoOrchestration.isEnabled()
+        pollTakeovers()
         Task {
             let codexCatalog = Task.detached { CodexModels.read() }
             let agyCatalog = Task.detached { AgyModels.read() }
@@ -259,6 +332,7 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return panel
     }()
     private var refreshTimer: Timer?
+    private var takeoverTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.target = self
@@ -275,10 +349,13 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         store.refresh()
         refreshTimer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refresh),
                                            userInfo: nil, repeats: true)
+        takeoverTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(pollTakeovers),
+                                            userInfo: nil, repeats: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
+        takeoverTimer?.invalidate()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -291,6 +368,8 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func refresh() { store.refresh() }
+
+    @objc private func pollTakeovers() { store.pollTakeovers() }
 
     @objc private func togglePopover() {
         if panel.isVisible {
@@ -317,11 +396,17 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func updateStatusItem() {
         let entries = MenuBarEntry.entries(from: store.readings)
+        let activeTakeovers = store.takeovers.filter(\.isActive)
+        let prefix = activeTakeovers.isEmpty ? "" : (activeTakeovers.count > 1 ? "⇄\(activeTakeovers.count) · " : "⇄ · ")
         statusItem.button?.attributedTitle = NSAttributedString(
-            string: entries.map(\.menuBarText).joined(separator: " · "),
+            string: prefix + entries.map(\.menuBarText).joined(separator: " · "),
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)]
         )
-        statusItem.button?.toolTip = entries.map(\.toolTipText).joined(separator: "\n")
+        var tips = entries.map(\.toolTipText)
+        for item in activeTakeovers {
+            tips.append("后台接力: \(item.repoName) (\(item.directionLabel)) \(item.stateBadge)")
+        }
+        statusItem.button?.toolTip = tips.joined(separator: "\n")
     }
 }
 
@@ -371,6 +456,10 @@ private struct QuotaPopover: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
+            if !store.takeovers.isEmpty {
+                Divider()
+                takeoverSection
+            }
             Divider()
             ViewThatFits(in: .vertical) {
                 details.fixedSize(horizontal: false, vertical: true)
@@ -397,6 +486,48 @@ private struct QuotaPopover: View {
         }
         .frame(width: 318)
         .fixedSize(horizontal: true, vertical: true)
+    }
+
+    private var takeoverSection: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Label("后台接力", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                if store.takeovers.contains(where: \.isTerminal) {
+                    Button("清除已完成", action: store.clearFinishedTakeovers)
+                        .buttonStyle(.link)
+                        .font(.caption2)
+                }
+            }
+            ForEach(store.takeovers) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(item.branch.isEmpty ? item.repoName : "\(item.repoName) · \(item.branch)")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Text(item.directionLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 6)
+                    Text(item.stateBadge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(takeoverBadgeColor(for: item))
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+
+    private func takeoverBadgeColor(for item: TakeoverItem) -> Color {
+        switch item.state {
+        case "running", "fallback": .accentColor
+        case "completed": .green
+        case "failed", "interrupted": .orange
+        default: .secondary
+        }
     }
 
     private var details: some View {

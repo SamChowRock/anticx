@@ -11,6 +11,23 @@ $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Installed = @()
 $Skipped = @()
 
+# Sync canonical scripts into both plugin directories before installation
+$kitDir = Join-Path $RepoRoot 'agentbridge-kit\current'
+if (Test-Path -LiteralPath (Join-Path $kitDir 'takeover.py') -PathType Leaf) {
+    foreach ($pluginScripts in @(
+        (Join-Path $RepoRoot 'antigravity-plugin\anticx\skills\anticx\scripts'),
+        (Join-Path $RepoRoot 'codex-plugin\plugins\anticx\skills\anticx\scripts')
+    )) {
+        New-Item -ItemType Directory -Force -Path $pluginScripts | Out-Null
+        Copy-Item -LiteralPath (Join-Path $kitDir 'takeover.py') -Destination (Join-Path $pluginScripts 'takeover.py') -Force
+        Copy-Item -LiteralPath (Join-Path $kitDir 'check_quota_meter.py') -Destination (Join-Path $pluginScripts 'check_quota_meter.py') -Force
+        $winPs1 = Join-Path $RepoRoot 'quota-meter\windows\AgentBridge\Start-Antigravity.ps1'
+        if (Test-Path -LiteralPath $winPs1 -PathType Leaf) {
+            Copy-Item -LiteralPath $winPs1 -Destination (Join-Path $pluginScripts 'Start-Antigravity.ps1') -Force
+        }
+    }
+}
+
 # 1. Install AI Quota Meter Windows app
 if (-not $SkipApp) {
     $zipPath = Join-Path $RepoRoot 'quota-meter\releases\AIQuotaMeter-win-x64.zip'
@@ -18,6 +35,7 @@ if (-not $SkipApp) {
 
     if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
         Write-Host "==> Installing AI Quota Meter to $InstallDir..."
+        Stop-Process -Name 'AIQuotaMeter' -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Expand-Archive -LiteralPath $zipPath -DestinationPath $InstallDir -Force
 

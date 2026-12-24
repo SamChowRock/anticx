@@ -11,6 +11,9 @@ import sys
 
 
 def quota_meter_preferences_dir() -> Path:
+    override = os.environ.get("ANTICX_PREFERENCES_DIR")
+    if override:
+        return Path(override).expanduser()
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/AI Quota Meter"
     if sys.platform == "win32":

@@ -1,7 +1,10 @@
-"""Start a local, sandboxed takeover between Codex and Antigravity."""
+"""Start a local, sandboxed takeover between Codex and Antigravity with automatic context packing, secret redaction, checkpointing, blind review packs, attribution history, and delta resume."""
+
+from __future__ import annotations
 
 import argparse
-import fcntl
+from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -11,10 +14,142 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from typing import Any
 import uuid
+
+if os.name == "posix":
+    import fcntl
+else:
+    fcntl = None  # type: ignore[assignment]
+if sys.platform == "win32":
+    import msvcrt
+else:
+    msvcrt = None  # type: ignore[assignment]
+
+
+ANTICX_DIRNAME = ".anticx"
+ACTIVE_TAKEOVERS_FILENAME = "active-takeovers.json"
+MAX_ACTIVE_TAKEOVER_ITEMS = 8
+SHORT_HANDOFF_THRESHOLD = 240
+DEFAULT_TRANSCRIPT_BUDGET = 12000
+DEFAULT_REVIEW_DIFF_BUDGET = 24000
+DEFAULT_TAIL_TURNS = 6
+UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+DECISION_ID_RE = re.compile(r"^(D-\d{3,})\s*[:：\-]\s*(.+)$", re.DOTALL)
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+NOISE_TAG_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context|SYSTEM_MESSAGE)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context|SYSTEM_MESSAGE)>",
+    re.DOTALL,
+)
+QUOTA_ERROR_RE = re.compile(
+    r"(?:insufficient_quota|quota[_\s-]*exceeded|rate[_\s-]*limit|too many requests|\b429\b|额度不足|配额已用尽)",
+    re.IGNORECASE,
+)
+RESUME_FALLBACK_ERROR_RE = re.compile(
+    r"(?:context_length_exceeded|context window|maximum context|token limit|prompt is too long|"
+    r"session.*not found|conversation.*not found|no such session|unknown session|invalid session|"
+    r"invalid conversation|cannot resume|failed to (?:load|resume))",
+    re.IGNORECASE,
+)
+
+# Secret Redaction Patterns (vendor-neutral before cross-provider context transfer)
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}"
+    r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{24,}"
+    r"|AIza[0-9A-Za-z\-_]{30,}"
+    r"|xox[baprs]-[A-Za-z0-9\-]{16,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|(?:hf|npm)_[A-Za-z0-9]{20,}"
+    r")\b"
+)
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+BEARER_RE = re.compile(
+    r"(?i)(\b(?:authorization\s*[:=]\s*)?bearer\s+)([A-Za-z0-9\-._~+/]{16,}=*)"
+)
+CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s/]{4,})(@)")
+SECRET_ASSIGN_RE = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CLIENT_SECRET|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*"
+    r"\s*[:=]\s*[\"']?)([^\s\"',;]{8,})([\"']?)"
+)
+SAFE_PLACEHOLDER_PREFIXES = ("<", "[", "$", "{", "/", "./", "../", "YOUR_", "EXAMPLE")
+
+
+def redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    out = KNOWN_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = JWT_RE.sub("[REDACTED_JWT]", out)
+    out = BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = CREDENTIAL_URL_RE.sub(r"\1[REDACTED]\3", out)
+
+    def _replace_assign(match: re.Match[str]) -> str:
+        prefix, val, suffix = match.group(1), match.group(2), match.group(3)
+        upper_val = val.upper()
+        if (
+            upper_val in {"TRUE", "FALSE", "NULL", "NONE", "UNDEFINED"}
+            or "REDACTED" in upper_val
+            or val.startswith(SAFE_PLACEHOLDER_PREFIXES)
+        ):
+            return match.group(0)
+        return f"{prefix}[REDACTED]{suffix}"
+
+    return SECRET_ASSIGN_RE.sub(_replace_assign, out)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_timestamp(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+        return datetime.fromisoformat(normalized).timestamp()
+    except ValueError:
+        return None
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                text=True,
+                capture_output=True,
+                timeout=3,
+                check=False,
+            ).stdout
+            return str(pid) in out
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno == errno.EPERM
 
 
 def quota_meter_preferences_dir() -> Path:
+    override = os.environ.get("ANTICX_PREFERENCES_DIR")
+    if override:
+        return Path(override).expanduser()
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/AI Quota Meter"
     if sys.platform == "win32":
@@ -30,6 +165,1239 @@ def is_auto_orchestration_enabled() -> bool:
     except OSError:
         return False
     return value in {"on", "true", "1"}
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def read_json_file(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def git_output(root: Path, args: list[str], timeout: int = 10) -> str:
+    try:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=True,
+        )
+        return res.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def git_ref_exists(root: Path, ref: str) -> bool:
+    if not ref:
+        return False
+    try:
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=True,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def resolve_git_root(worktree: Path | None = None) -> Path:
+    cwd = (worktree or Path.cwd()).expanduser().resolve()
+    out = subprocess.check_output(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=cwd,
+        text=True,
+    ).strip()
+    return Path(out).resolve()
+
+
+def ensure_anticx_dir(root: Path) -> Path:
+    anticx_dir = root / ANTICX_DIRNAME
+    anticx_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    exclude_rel = git_output(root, ["rev-parse", "--git-path", "info/exclude"])
+    if exclude_rel:
+        exclude_path = (root / exclude_rel).resolve()
+        try:
+            exclude_path.parent.mkdir(parents=True, exist_ok=True)
+            existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+            lines = {line.strip() for line in existing.splitlines()}
+            if not (lines & {"/.anticx/", "/.anticx", ".anticx/", ".anticx"}):
+                prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+                with exclude_path.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{prefix}# AntiCX local handoff and checkpoint state\n/.anticx/\n")
+        except OSError:
+            pass
+    return anticx_dir
+
+
+def state_base_dir() -> Path:
+    override = os.environ.get("ANTICX_STATE_DIR")
+    if override:
+        base = Path(override).expanduser().resolve()
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return base
+    uid_suffix = str(os.getuid()) if hasattr(os, "getuid") else os.environ.get("USERNAME", "user")
+    state = Path(tempfile.gettempdir()) / f"agentbridge-takeovers-{uid_suffix}"
+    state.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        status = state.stat()
+        if state.is_symlink() or status.st_uid != os.getuid() or (status.st_mode & 0o077):
+            raise RuntimeError("The local takeover log directory is not private.")
+    return state
+
+
+def worktree_scope(root: Path) -> str:
+    return hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+
+
+# ---------------------------------------------------------------------------
+# Item 1: Active Takeover Feed for AI Quota Meter Menu Bar / System Tray
+# ---------------------------------------------------------------------------
+
+
+def update_active_takeovers_feed(entry: dict[str, Any]) -> None:
+    pref_dir = quota_meter_preferences_dir()
+    feed_path = pref_dir / ACTIVE_TAKEOVERS_FILENAME
+    now_ts = time.time()
+    now_iso = utc_now_iso()
+
+    existing = read_json_file(feed_path)
+    raw_items = existing.get("items") if isinstance(existing, dict) else []
+    items: list[dict[str, Any]] = [x for x in (raw_items or []) if isinstance(x, dict) and x.get("id")]
+
+    entry_id = str(entry["id"])
+    replaced = False
+    cleaned: list[dict[str, Any]] = []
+
+    for item in items:
+        item_id = str(item.get("id"))
+        if item_id == entry_id:
+            merged = dict(item)
+            merged.update(entry)
+            merged["updated_at"] = now_iso
+            cleaned.append(merged)
+            replaced = True
+            continue
+
+        # Reconcile stale running entries whose background PID exited abnormally
+        state = str(item.get("state") or "")
+        pid_val = item.get("pid")
+        if state in {"running", "fallback"} and isinstance(pid_val, int) and not is_pid_alive(pid_val):
+            item = dict(item)
+            item["state"] = "interrupted"
+            item["completed_at"] = item.get("completed_at") or now_iso
+            item["updated_at"] = now_iso
+
+        # Prune finished items older than 24h
+        comp_ts = parse_iso_timestamp(item.get("completed_at") or item.get("updated_at"))
+        if item.get("state") in {"completed", "failed", "interrupted"} and comp_ts and (now_ts - comp_ts) > 86400:
+            continue
+        cleaned.append(item)
+
+    if not replaced:
+        fresh = dict(entry)
+        fresh.setdefault("started_at", now_iso)
+        fresh["updated_at"] = now_iso
+        cleaned.insert(0, fresh)
+
+    # Sort active first, then by updated_at descending
+    cleaned.sort(
+        key=lambda x: (
+            0 if str(x.get("state")) in {"running", "fallback"} else 1,
+            -(parse_iso_timestamp(x.get("updated_at")) or 0.0),
+        )
+    )
+    payload = {
+        "version": 1,
+        "updated_at": now_iso,
+        "items": cleaned[:MAX_ACTIVE_TAKEOVER_ITEMS],
+    }
+    try:
+        atomic_write_json(feed_path, payload)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Item 4: AI Attribution History (.anticx/history.jsonl)
+# ---------------------------------------------------------------------------
+
+
+def append_attribution_event(root: Path, event: dict[str, Any]) -> None:
+    anticx_dir = ensure_anticx_dir(root)
+    history_path = anticx_dir / "history.jsonl"
+    record = {"timestamp": utc_now_iso(), **event}
+    try:
+        with history_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_attribution_history(root: Path, limit: int = 20) -> list[dict[str, Any]]:
+    history_path = root / ANTICX_DIRNAME / "history.jsonl"
+    if not history_path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        for line in history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    records.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        return []
+    return records[-max(1, limit) :]
+
+
+def collect_touched_files(root: Path, start_head: str | None, end_head: str | None) -> list[str]:
+    files: set[str] = set()
+    if start_head and end_head and start_head != end_head and git_ref_exists(root, start_head) and git_ref_exists(root, end_head):
+        committed = git_output(root, ["diff", "--name-only", f"{start_head}..{end_head}"])
+        for line in committed.splitlines():
+            if line.strip():
+                files.add(line.strip())
+    for line in git_output(root, ["diff", "--name-only"]).splitlines():
+        if line.strip():
+            files.add(line.strip())
+    for line in git_output(root, ["diff", "--cached", "--name-only"]).splitlines():
+        if line.strip():
+            files.add(line.strip())
+    for line in git_output(root, ["ls-files", "--others", "--exclude-standard"]).splitlines():
+        if line.strip():
+            files.add(line.strip())
+    return sorted(files)[:50]
+
+
+def format_attribution_markdown(records: list[dict[str, Any]]) -> str:
+    if not records:
+        return ""
+    lines: list[str] = []
+    for rec in records:
+        ev = str(rec.get("event") or "")
+        ts = str(rec.get("timestamp") or "")
+        if ev == "takeover_completed":
+            agent = rec.get("target") or "agent"
+            model = rec.get("model") or "default"
+            mode = rec.get("mode") or "fresh"
+            code = rec.get("exit_code")
+            sh = str(rec.get("start_head") or "")[:8]
+            eh = str(rec.get("end_head") or "")[:8]
+            head_span = f"{sh}..{eh}" if (sh and eh and sh != eh) else (eh or sh or "HEAD")
+            files = rec.get("files_touched") or []
+            file_note = f", files={len(files)} ({', '.join(files[:4])}{'…' if len(files) > 4 else ''})" if files else ""
+            lines.append(f"- `{ts}` **{agent}** (`{model}`, `{mode}`, exit={code}) @ `{head_span}`{file_note}")
+        elif ev == "handoff_started":
+            frm = rec.get("from_agent") or "?"
+            to = rec.get("target") or "?"
+            sh = str(rec.get("start_head") or "")[:8]
+            lines.append(f"- `{ts}` handoff `{frm} -> {to}` @ `{sh}`")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint Management (.anticx/checkpoint.json)
+# ---------------------------------------------------------------------------
+
+
+def load_checkpoint(root: Path) -> dict[str, Any]:
+    path = root / ANTICX_DIRNAME / "checkpoint.json"
+    data = read_json_file(path)
+    live_head = git_output(root, ["rev-parse", "HEAD"])
+    if data:
+        data.setdefault("version", 1)
+        data.setdefault("worktree", str(root))
+        data.setdefault("base_head", data.get("head") or live_head)
+        data.setdefault("status", "")
+        data.setdefault("decisions", [])
+        data.setdefault("blockers", [])
+        data.setdefault("verify_commands", [])
+        return data
+    return {
+        "version": 1,
+        "worktree": str(root),
+        "branch": git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
+        "base_head": live_head,
+        "head": live_head,
+        "status": "",
+        "decisions": [],
+        "blockers": [],
+        "verify_commands": [],
+        "updated_by": None,
+        "updated_at": None,
+    }
+
+
+def get_checkpoint_snapshot(root: Path, include_git_status: bool = True) -> dict[str, Any]:
+    cp = load_checkpoint(root)
+    live_branch = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    live_head = git_output(root, ["rev-parse", "HEAD"])
+    recorded_head = cp.get("head") or ""
+    result = dict(cp)
+    result["current_branch"] = live_branch
+    result["current_head"] = live_head
+    result["head_changed_since_checkpoint"] = bool(recorded_head and live_head and recorded_head != live_head)
+    if include_git_status:
+        result["git_status_short"] = git_output(root, ["status", "-sb"])
+    history = read_attribution_history(root, limit=5)
+    if history:
+        result["recent_attribution"] = history
+    return result
+
+
+def next_decision_id(decisions: list[dict[str, Any]]) -> str:
+    highest = 0
+    for item in decisions:
+        raw_id = str(item.get("id", ""))
+        match = re.fullmatch(r"D-(\d+)", raw_id)
+        if match:
+            highest = max(highest, int(match.group(1)))
+    return f"D-{highest + 1:03d}"
+
+
+def update_checkpoint_data(
+    root: Path,
+    *,
+    status: str | None = None,
+    decisions: list[str] | None = None,
+    blockers: list[str] | None = None,
+    clear_blockers: bool = False,
+    verify_commands: list[str] | None = None,
+    base_ref: str | None = None,
+    author: str | None = None,
+) -> dict[str, Any]:
+    anticx_dir = ensure_anticx_dir(root)
+    cp = load_checkpoint(root)
+    now = utc_now_iso()
+    actor = (author or "agent").strip() or "agent"
+    live_head = git_output(root, ["rev-parse", "HEAD"])
+
+    if base_ref:
+        resolved_base = git_output(root, ["rev-parse", f"{base_ref}^{{commit}}"])
+        if resolved_base:
+            cp["base_head"] = resolved_base
+    elif not cp.get("base_head") and live_head:
+        cp["base_head"] = live_head
+
+    if status is not None:
+        cp["status"] = redact_secrets(status.strip())
+
+    existing_decisions: list[dict[str, Any]] = [
+        d for d in cp.get("decisions", []) if isinstance(d, dict) and d.get("summary")
+    ]
+    for raw in decisions or []:
+        text = redact_secrets(raw.strip())
+        if not text:
+            continue
+        match = DECISION_ID_RE.match(text)
+        if match:
+            dec_id, summary = match.group(1).upper(), match.group(2).strip()
+            replaced = False
+            for item in existing_decisions:
+                if str(item.get("id", "")).upper() == dec_id:
+                    item["summary"] = summary
+                    item["author"] = actor
+                    item["updated_at"] = now
+                    replaced = True
+                    break
+            if not replaced:
+                existing_decisions.append(
+                    {"id": dec_id, "summary": summary, "author": actor, "updated_at": now}
+                )
+        else:
+            if not any(str(item.get("summary", "")).strip() == text for item in existing_decisions):
+                existing_decisions.append(
+                    {
+                        "id": next_decision_id(existing_decisions),
+                        "summary": text,
+                        "author": actor,
+                        "updated_at": now,
+                    }
+                )
+    cp["decisions"] = existing_decisions
+
+    if clear_blockers:
+        cp["blockers"] = []
+    if blockers is not None:
+        cp["blockers"] = [redact_secrets(b.strip()) for b in blockers if b.strip()]
+    if verify_commands is not None:
+        cp["verify_commands"] = [redact_secrets(c.strip()) for c in verify_commands if c.strip()]
+
+    cp["worktree"] = str(root)
+    cp["branch"] = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    cp["head"] = live_head
+    cp["updated_by"] = actor
+    cp["updated_at"] = now
+
+    atomic_write_json(anticx_dir / "checkpoint.json", cp)
+    return cp
+
+
+# ---------------------------------------------------------------------------
+# Item 3: Orca-Style Blind Review Pack (Anchored at base_head)
+# ---------------------------------------------------------------------------
+
+
+def build_blind_review_pack(
+    root: Path,
+    *,
+    base_ref: str | None = None,
+    goal: str | None = None,
+    max_diff_chars: int = DEFAULT_REVIEW_DIFF_BUDGET,
+    save_file: bool = True,
+) -> dict[str, Any]:
+    anticx_dir = ensure_anticx_dir(root)
+    cp = load_checkpoint(root)
+    live_branch = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]) or "HEAD"
+    live_head = git_output(root, ["rev-parse", "HEAD"]) or "UNBORN"
+
+    anchor = ""
+    if base_ref and git_ref_exists(root, base_ref):
+        anchor = git_output(root, ["rev-parse", f"{base_ref}^{{commit}}"])
+    elif cp.get("base_head") and git_ref_exists(root, str(cp["base_head"])):
+        anchor = str(cp["base_head"])
+    elif git_ref_exists(root, "HEAD"):
+        dirty = bool(git_output(root, ["status", "--porcelain", "-uno"]))
+        if not dirty and git_ref_exists(root, "HEAD~1"):
+            anchor = git_output(root, ["rev-parse", "HEAD~1"])
+        else:
+            anchor = live_head
+
+    commit_log = (
+        git_output(root, ["log", "--oneline", f"{anchor}..HEAD"])
+        if (anchor and anchor != live_head)
+        else ""
+    )
+    diff_stat = git_output(root, ["diff", "--stat", anchor]) if anchor else git_output(root, ["diff", "--stat"])
+    raw_diff = git_output(root, ["diff", anchor], timeout=15) if anchor else git_output(root, ["diff"], timeout=15)
+    untracked = [
+        ln.strip()
+        for ln in git_output(root, ["ls-files", "--others", "--exclude-standard"]).splitlines()
+        if ln.strip()
+    ]
+
+    untracked_previews: list[str] = []
+    for rel in untracked[:12]:
+        candidate = root / rel
+        if candidate.is_file():
+            try:
+                snippet = candidate.read_text(encoding="utf-8", errors="replace")[:2000]
+                untracked_previews.append(f"--- /dev/null\n+++ b/{rel}\n{snippet}")
+            except OSError:
+                continue
+
+    combined_diff = raw_diff
+    if untracked_previews:
+        combined_diff = (combined_diff + "\n\n" + "\n\n".join(untracked_previews)).strip()
+    redacted_diff = truncate_middle(redact_secrets(combined_diff) or "(no diff detected)", max(1000, max_diff_chars))
+
+    cp_md = format_checkpoint_markdown(cp)
+    goal_section = redact_secrets(goal.strip()) if goal and goal.strip() else ""
+
+    lines = [
+        "# AntiCX Independent Blind Review Pack",
+        "",
+        "## Reviewer Contract (No Coder Chain-of-Thought Attached)",
+        "- You are performing an independent, read-only code review.",
+        "- Deliberately evaluate ONLY the task requirements, agreed decisions, and actual code diff below.",
+        "- Report concrete findings ordered by severity (`[P0]` blocking bug/security, `[P1]` edge-case/regression, `[P2]` maintainability/test gap) with exact `file:line` locations, or state `LGTM` with any residual verification risks.",
+        "",
+        "## Repository Anchor",
+        f"- **Worktree**: `{root}`",
+        f"- **Branch**: `{live_branch}`",
+        f"- **Base Commit**: `{anchor or 'N/A'}`",
+        f"- **Current HEAD**: `{live_head}`",
+    ]
+    if goal_section:
+        lines.extend(["", "## Task Goal & Acceptance Criteria", goal_section])
+    if cp_md:
+        lines.extend(["", "## Agreed Checkpoint Consensus", cp_md])
+    if commit_log:
+        lines.extend(["", f"## Commits (`{(anchor or '')[:8]}..{live_head[:8]}`)", f"```text\n{commit_log}\n```"])
+    lines.extend(
+        [
+            "",
+            "## Diff Stat",
+            f"```text\n{diff_stat or '(no tracked file diff)'}\n```",
+        ]
+    )
+    if untracked:
+        lines.extend(["", "## Untracked Files", "\n".join(f"- `{u}`" for u in untracked[:30])])
+    lines.extend(["", "## Unified Diff (Redacted)", f"```diff\n{redacted_diff}\n```", ""])
+
+    markdown = "\n".join(lines)
+    review_path = anticx_dir / "review-pack.md"
+    if save_file:
+        atomic_write_text(review_path, markdown)
+
+    return {
+        "worktree": str(root),
+        "branch": live_branch,
+        "base_head": anchor,
+        "current_head": live_head,
+        "untracked_files": untracked,
+        "review_pack_path": str(review_path) if save_file else None,
+        "review_pack": markdown,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Native Session Transcript & Session ID Extraction (Best-Effort + Redacted)
+# ---------------------------------------------------------------------------
+
+
+def clean_turn_text(text: str) -> str:
+    stripped = NOISE_TAG_RE.sub("", text).strip()
+    req_match = USER_REQUEST_RE.search(stripped)
+    if req_match:
+        stripped = req_match.group(1).strip()
+    return redact_secrets(stripped)
+
+
+def extract_text_from_content_items(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                item_type = str(item.get("type", ""))
+                if item_type in {"input_text", "output_text", "text", ""}:
+                    val = item.get("text") or item.get("content")
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        return "\n".join(parts)
+    return ""
+
+
+def parse_codex_jsonl_file(path: Path, expected_root: Path | None = None) -> tuple[str | None, list[tuple[str, str]]]:
+    session_id: str | None = None
+    matched_cwd = expected_root is None
+    turns: list[tuple[str, str]] = []
+    expected_str = str(expected_root) if expected_root else ""
+
+    name_uuids = UUID_RE.findall(path.stem)
+    if name_uuids:
+        session_id = name_uuids[-1]
+
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for idx, line in enumerate(handle):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                for key in ("thread_id", "session_id", "conversation_id"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        session_id = val.strip()
+
+                ev_type = str(obj.get("type", ""))
+                payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+
+                if ev_type in {"session_meta", "turn_context"}:
+                    if isinstance(payload.get("id"), str) and payload["id"].strip():
+                        session_id = payload["id"].strip()
+                    cwd_val = payload.get("cwd") or obj.get("cwd")
+                    if isinstance(cwd_val, str) and expected_root is not None:
+                        try:
+                            resolved_cwd = Path(cwd_val).resolve()
+                            if resolved_cwd == expected_root or expected_root in resolved_cwd.parents:
+                                matched_cwd = True
+                            elif idx < 15 and not matched_cwd:
+                                return None, []
+                        except OSError:
+                            if cwd_val == expected_str:
+                                matched_cwd = True
+
+                if ev_type == "response_item":
+                    p_type = str(payload.get("type", ""))
+                    role = str(payload.get("role", ""))
+                    if p_type == "message" and role in {"user", "assistant"}:
+                        txt = clean_turn_text(extract_text_from_content_items(payload.get("content")))
+                        if txt and not txt.startswith("# AGENTS.md"):
+                            turns.append((role, txt))
+                elif ev_type == "event_msg":
+                    msg_type = str(payload.get("type", ""))
+                    msg = payload.get("message")
+                    if msg_type == "user_message" and isinstance(msg, str):
+                        txt = clean_turn_text(msg)
+                        if txt:
+                            turns.append(("user", txt))
+                    elif msg_type == "agent_message" and isinstance(msg, str):
+                        txt = clean_turn_text(msg)
+                        if txt:
+                            turns.append(("assistant", txt))
+                elif ev_type == "item.completed":
+                    item = obj.get("item")
+                    if isinstance(item, dict) and item.get("type") in {"agent_message", "message"}:
+                        txt = clean_turn_text(
+                            item.get("text") or extract_text_from_content_items(item.get("content"))
+                        )
+                        if txt:
+                            turns.append(("assistant", txt))
+    except OSError:
+        return None, []
+
+    if not matched_cwd:
+        return None, []
+
+    deduped: list[tuple[str, str]] = []
+    for role, txt in turns:
+        if not deduped or deduped[-1] != (role, txt):
+            deduped.append((role, txt))
+    return session_id, deduped
+
+
+def parse_agy_transcript_file(
+    path: Path, expected_root: Path | None = None
+) -> tuple[str | None, list[tuple[str, str]]]:
+    conv_id: str | None = None
+    for parent in path.parents:
+        if UUID_RE.fullmatch(parent.name):
+            conv_id = parent.name
+            break
+
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, []
+
+    if expected_root is not None and str(expected_root) not in raw_text:
+        return None, []
+
+    turns: list[tuple[str, str]] = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        source = str(obj.get("source", ""))
+        step_type = str(obj.get("type", ""))
+        content = obj.get("content")
+        if source == "USER_EXPLICIT" and step_type == "USER_INPUT" and isinstance(content, str):
+            txt = clean_turn_text(content)
+            if txt:
+                turns.append(("user", txt))
+        elif source == "MODEL" and step_type == "PLANNER_RESPONSE" and isinstance(content, str):
+            txt = clean_turn_text(content)
+            if txt:
+                turns.append(("assistant", txt))
+    return conv_id, turns
+
+
+def parse_agy_result_json(path: Path) -> tuple[str | None, list[tuple[str, str]]]:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, []
+    if not raw:
+        return None, []
+
+    conv_id: str | None = None
+    turns: list[tuple[str, str]] = []
+
+    def inspect_obj(obj: dict[str, Any]) -> None:
+        nonlocal conv_id
+        for key in ("conversationId", "conversation_id", "sessionId", "session_id", "thread_id", "id"):
+            val = obj.get(key)
+            if isinstance(val, str) and UUID_RE.fullmatch(val.strip()):
+                conv_id = val.strip()
+                break
+        for key in ("response", "result", "output", "text", "content", "message"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                turns.append(("assistant", clean_turn_text(val)))
+                break
+
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            inspect_obj(parsed)
+    except ValueError:
+        for line in raw.splitlines():
+            try:
+                item = json.loads(line)
+                if isinstance(item, dict):
+                    inspect_obj(item)
+            except ValueError:
+                continue
+    return conv_id, turns
+
+
+def scan_codex_sessions(root: Path) -> tuple[str | None, list[tuple[str, str]], Path | None]:
+    codex_home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+    sessions_dir = codex_home / "sessions"
+    if not sessions_dir.is_dir():
+        return None, [], None
+    try:
+        candidates = sorted(
+            sessions_dir.rglob("*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:40]
+    except OSError:
+        return None, [], None
+
+    for candidate in candidates:
+        sid, turns = parse_codex_jsonl_file(candidate, expected_root=root)
+        if sid or turns:
+            return sid, turns, candidate
+    return None, [], None
+
+
+def scan_agy_sessions(root: Path) -> tuple[str | None, list[tuple[str, str]], Path | None]:
+    brain_dir = Path(
+        os.environ.get("ANTIGRAVITY_BRAIN_DIR", Path.home() / ".gemini/antigravity/brain")
+    ).expanduser()
+    if not brain_dir.is_dir():
+        return None, [], None
+    try:
+        candidates: list[Path] = []
+        for entry in brain_dir.iterdir():
+            transcript = entry / ".system_generated/logs/transcript.jsonl"
+            if transcript.is_file():
+                candidates.append(transcript)
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None, [], None
+
+    for candidate in candidates[:25]:
+        cid, turns = parse_agy_transcript_file(candidate, expected_root=root)
+        if cid or turns:
+            return cid, turns, candidate
+    return None, [], None
+
+
+def truncate_middle(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit < 120:
+        return text[:limit]
+    head_len = int(limit * 0.6)
+    tail_len = limit - head_len - 32
+    return f"{text[:head_len].rstrip()}\n...[truncated]...\n{text[-max(1, tail_len):].lstrip()}"
+
+
+def format_transcript_budget(
+    turns: list[tuple[str, str]],
+    *,
+    source_label: str,
+    session_id: str | None = None,
+    max_chars: int = DEFAULT_TRANSCRIPT_BUDGET,
+    tail_turns: int = DEFAULT_TAIL_TURNS,
+    query: str | None = None,
+) -> str:
+    if not turns:
+        return ""
+
+    header_parts = [f"Source: {source_label}"]
+    if session_id:
+        header_parts.append(f"Session: {session_id}")
+    header = " | ".join(header_parts)
+
+    if query:
+        needle = query.lower()
+        matched_indices: list[int] = []
+        for idx, (_, txt) in enumerate(turns):
+            if needle in txt.lower():
+                for neighbor in (idx - 1, idx, idx + 1):
+                    if 0 <= neighbor < len(turns) and neighbor not in matched_indices:
+                        matched_indices.append(neighbor)
+        if not matched_indices:
+            return f"({header}) No transcript turns matched query: {query!r}"
+        selected = [(idx, turns[idx][0], turns[idx][1]) for idx in matched_indices]
+    else:
+        first_user_idx = next((i for i, (r, _) in enumerate(turns) if r == "user"), 0)
+        tail_start = max(0, len(turns) - max(1, tail_turns))
+        indices = [first_user_idx] if first_user_idx < tail_start else []
+        indices.extend(range(tail_start, len(turns)))
+        selected = [(idx, turns[idx][0], turns[idx][1]) for idx in indices]
+
+    per_turn_cap = max(600, max_chars // max(2, len(selected)))
+    blocks: list[str] = [f"### Conversation Slice ({header})"]
+    used = len(blocks[0])
+
+    for pos, (idx, role, txt) in enumerate(selected):
+        label = (
+            "Initial User Goal"
+            if (pos == 0 and not query and role == "user" and idx == 0)
+            else f"Turn #{idx + 1} ({role})"
+        )
+        remaining = max_chars - used - len(label) - 16
+        if remaining <= 80:
+            break
+        body = truncate_middle(redact_secrets(txt), min(per_turn_cap, remaining))
+        block = f"\n#### {label}\n{body}\n"
+        blocks.append(block)
+        used += len(block)
+
+    return "".join(blocks).strip()
+
+
+# ---------------------------------------------------------------------------
+# Session Mapping Ledger (sessions.json)
+# ---------------------------------------------------------------------------
+
+
+def session_ledger_paths(root: Path, state_dir: Path | None = None) -> list[Path]:
+    paths = [root / ANTICX_DIRNAME / "sessions.json"]
+    if state_dir is not None:
+        paths.insert(0, state_dir / f"{worktree_scope(root)}-sessions.json")
+    return paths
+
+
+def load_session_ledger(root: Path, state_dir: Path | None = None) -> dict[str, Any]:
+    for candidate in session_ledger_paths(root, state_dir):
+        data = read_json_file(candidate)
+        if data and isinstance(data.get("sessions"), dict):
+            return data
+    return {"worktree": str(root), "sessions": {}, "last_handoff": None}
+
+
+def save_session_ledger(root: Path, ledger: dict[str, Any], state_dir: Path | None = None) -> None:
+    ensure_anticx_dir(root)
+    ledger["worktree"] = str(root)
+    for target_path in session_ledger_paths(root, state_dir):
+        try:
+            atomic_write_json(target_path, ledger)
+        except OSError:
+            pass
+
+
+def extract_run_session_id(target: str, run_dir: Path) -> str | None:
+    if target == "codex":
+        result_file = run_dir / "result.jsonl"
+        if result_file.is_file():
+            sid, _ = parse_codex_jsonl_file(result_file, expected_root=None)
+            return sid
+    else:
+        result_file = run_dir / "result.json"
+        if result_file.is_file():
+            cid, _ = parse_agy_result_json(result_file)
+            return cid
+    return None
+
+
+def refresh_ledger_from_previous_runs(root: Path, ledger: dict[str, Any]) -> dict[str, Any]:
+    sessions = ledger.setdefault("sessions", {})
+    for agent in ("codex", "agy"):
+        entry = sessions.get(agent)
+        if not isinstance(entry, dict):
+            continue
+        if not entry.get("session_id") and entry.get("last_run_dir"):
+            sid = extract_run_session_id(agent, Path(str(entry["last_run_dir"])))
+            if sid:
+                entry["session_id"] = sid
+                entry["updated_at"] = utc_now_iso()
+    return ledger
+
+
+# ---------------------------------------------------------------------------
+# Automatic Context Packing & Transcript Reader
+# ---------------------------------------------------------------------------
+
+
+def collect_transcript_for_worktree(
+    root: Path,
+    *,
+    preferred_agent: str | None = None,
+    source: str = "auto",
+    max_chars: int = DEFAULT_TRANSCRIPT_BUDGET,
+    tail_turns: int = DEFAULT_TAIL_TURNS,
+    query: str | None = None,
+) -> dict[str, Any]:
+    cached_path = root / ANTICX_DIRNAME / "last-transcript.md"
+    if source == "cached":
+        text = redact_secrets(cached_path.read_text(encoding="utf-8")) if cached_path.is_file() else ""
+        if query and text:
+            lines = [ln for ln in text.splitlines() if query.lower() in ln.lower()]
+            text = "\n".join(lines) if lines else f"No cached lines matched query: {query!r}"
+        return {
+            "source": "cached",
+            "session_id": None,
+            "transcript": text[:max_chars],
+            "cached_path": str(cached_path) if cached_path.is_file() else None,
+        }
+
+    order: list[str]
+    if source in {"codex", "agy", "last_run"}:
+        order = [source]
+    else:
+        if preferred_agent == "codex":
+            order = ["codex", "last_run", "agy"]
+        elif preferred_agent == "agy":
+            order = ["agy", "last_run", "codex"]
+        else:
+            order = ["codex", "agy", "last_run"]
+
+    for item in order:
+        if item == "codex":
+            sid, turns, log_path = scan_codex_sessions(root)
+            if turns:
+                formatted = format_transcript_budget(
+                    turns,
+                    source_label="codex-native",
+                    session_id=sid,
+                    max_chars=max_chars,
+                    tail_turns=tail_turns,
+                    query=query,
+                )
+                return {
+                    "source": "codex",
+                    "session_id": sid,
+                    "log_path": str(log_path) if log_path else None,
+                    "turns_count": len(turns),
+                    "transcript": formatted,
+                }
+        elif item == "agy":
+            cid, turns, log_path = scan_agy_sessions(root)
+            if turns:
+                formatted = format_transcript_budget(
+                    turns,
+                    source_label="agy-native",
+                    session_id=cid,
+                    max_chars=max_chars,
+                    tail_turns=tail_turns,
+                    query=query,
+                )
+                return {
+                    "source": "agy",
+                    "session_id": cid,
+                    "log_path": str(log_path) if log_path else None,
+                    "turns_count": len(turns),
+                    "transcript": formatted,
+                }
+        elif item == "last_run":
+            ledger = load_session_ledger(root)
+            last = ledger.get("last_handoff")
+            if isinstance(last, dict) and last.get("run_dir"):
+                rdir = Path(str(last["run_dir"]))
+                rtarget = str(last.get("target", ""))
+                if rtarget == "codex" and (rdir / "result.jsonl").is_file():
+                    sid, turns = parse_codex_jsonl_file(rdir / "result.jsonl", expected_root=None)
+                elif (rdir / "result.json").is_file():
+                    sid, turns = parse_agy_result_json(rdir / "result.json")
+                else:
+                    sid, turns = None, []
+                if not turns and (rdir / "last_message.txt").is_file():
+                    try:
+                        msg = clean_turn_text((rdir / "last_message.txt").read_text(encoding="utf-8"))
+                        if msg:
+                            turns = [("assistant", msg)]
+                    except OSError:
+                        pass
+                if turns:
+                    formatted = format_transcript_budget(
+                        turns,
+                        source_label=f"takeover-{rtarget or 'run'}",
+                        session_id=sid,
+                        max_chars=max_chars,
+                        tail_turns=tail_turns,
+                        query=query,
+                    )
+                    return {
+                        "source": "last_run",
+                        "session_id": sid,
+                        "log_path": str(rdir),
+                        "turns_count": len(turns),
+                        "transcript": formatted,
+                    }
+
+    if cached_path.is_file():
+        try:
+            cached_text = redact_secrets(cached_path.read_text(encoding="utf-8"))
+            if query:
+                paragraphs = [p for p in cached_text.split("\n#### ") if query.lower() in p.lower()]
+                cached_text = "\n#### ".join(paragraphs) if paragraphs else f"No cached turns matched query: {query!r}"
+            return {
+                "source": "cached",
+                "session_id": None,
+                "transcript": cached_text[:max_chars],
+                "cached_path": str(cached_path),
+            }
+        except OSError:
+            pass
+
+    return {"source": "none", "session_id": None, "transcript": ""}
+
+
+def format_checkpoint_markdown(cp: dict[str, Any]) -> str:
+    lines: list[str] = []
+    status = str(cp.get("status") or "").strip()
+    if status:
+        lines.append(f"- **Status**: {status}")
+    base_head = str(cp.get("base_head") or "").strip()
+    if base_head:
+        lines.append(f"- **Base Commit**: `{base_head[:12]}`")
+    decisions = cp.get("decisions") or []
+    if decisions:
+        lines.append("- **Decisions**:")
+        for item in decisions:
+            if isinstance(item, dict) and item.get("summary"):
+                lines.append(f"  - `{item.get('id', 'D-???')}`: {item['summary']}")
+    blockers = cp.get("blockers") or []
+    if blockers:
+        lines.append("- **Blockers**:")
+        for b in blockers:
+            lines.append(f"  - {b}")
+    verify_cmds = cp.get("verify_commands") or []
+    if verify_cmds:
+        lines.append("- **Verify Commands**: " + ", ".join(f"`{c}`" for c in verify_cmds))
+    return "\n".join(lines)
+
+
+def pack_worktree_context(
+    root: Path,
+    *,
+    handoff_arg: Path | None,
+    target: str,
+    test_output_path: Path | None = None,
+    source_session_override: str | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    anticx_dir = ensure_anticx_dir(root)
+    outgoing_agent = "codex" if target == "agy" else "agy"
+
+    branch = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]) or "HEAD"
+    head = git_output(root, ["rev-parse", "HEAD"]) or "UNBORN"
+    status_sb = git_output(root, ["status", "-sb"]) or "(clean)"
+    diff_stat = git_output(root, ["diff", "--stat"]) or "(no unstaged changes)"
+    staged_stat = git_output(root, ["diff", "--cached", "--stat"]) or "(no staged changes)"
+    recent_commits = git_output(root, ["log", "-n", "5", "--oneline", "--decorate"]) or "(no commits)"
+
+    # Ensure checkpoint has base_head anchored on first pack/handoff
+    cp = load_checkpoint(root)
+    if not (anticx_dir / "checkpoint.json").is_file() and head != "UNBORN":
+        cp["base_head"] = head
+        atomic_write_json(anticx_dir / "checkpoint.json", cp)
+    cp_md = format_checkpoint_markdown(cp)
+    attribution_md = format_attribution_markdown(read_attribution_history(root, limit=5))
+
+    test_log_text = ""
+    candidate_test_log = test_output_path or (anticx_dir / "last-test.log")
+    if candidate_test_log and candidate_test_log.is_file():
+        try:
+            raw_test = candidate_test_log.read_text(encoding="utf-8", errors="replace").strip()
+            if raw_test:
+                test_log_text = redact_secrets(raw_test[-4000:])
+        except OSError:
+            pass
+
+    transcript_info = collect_transcript_for_worktree(
+        root,
+        preferred_agent=outgoing_agent,
+        source="auto",
+        max_chars=DEFAULT_TRANSCRIPT_BUDGET,
+        tail_turns=DEFAULT_TAIL_TURNS,
+    )
+    transcript_slice = redact_secrets(str(transcript_info.get("transcript") or "").strip())
+    if transcript_slice:
+        atomic_write_text(anticx_dir / "last-transcript.md", transcript_slice + "\n")
+
+    ledger = refresh_ledger_from_previous_runs(root, load_session_ledger(root, state_dir))
+    outgoing_sid = source_session_override or (
+        transcript_info.get("session_id") if transcript_info.get("source") == outgoing_agent else None
+    )
+    if not outgoing_sid:
+        if outgoing_agent == "codex":
+            outgoing_sid, _, _ = scan_codex_sessions(root)
+        else:
+            outgoing_sid, _, _ = scan_agy_sessions(root)
+
+    sessions = ledger.setdefault("sessions", {})
+    prev_out_entry = sessions.get(outgoing_agent) if isinstance(sessions.get(outgoing_agent), dict) else {}
+    if outgoing_sid or prev_out_entry:
+        updated_out = dict(prev_out_entry)
+        if outgoing_sid:
+            updated_out["session_id"] = outgoing_sid
+        updated_out["head_at_handoff"] = head
+        updated_out["updated_at"] = utc_now_iso()
+        sessions[outgoing_agent] = updated_out
+        save_session_ledger(root, ledger, state_dir)
+
+    if handoff_arg is None:
+        handoff_path = anticx_dir / "handoff.md"
+    else:
+        resolved_arg = handoff_arg.expanduser()
+        if not resolved_arg.is_absolute():
+            resolved_arg = (Path.cwd() / resolved_arg).resolve()
+        else:
+            resolved_arg = resolved_arg.resolve()
+        if root not in resolved_arg.parents:
+            raise ValueError("The handoff Markdown must be inside the current task worktree")
+        handoff_path = resolved_arg
+
+    existing_handoff = ""
+    if handoff_path.is_file():
+        try:
+            existing_handoff = handoff_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            existing_handoff = ""
+
+    handoff_was_auto_created = False
+    handoff_is_short = len(existing_handoff) < SHORT_HANDOFF_THRESHOLD
+
+    pack_sections = [
+        "# AntiCX Auto Context Pack",
+        f"- **Generated At**: `{utc_now_iso()}`",
+        f"- **Worktree**: `{root}`",
+        f"- **Branch**: `{branch}`",
+        f"- **HEAD**: `{head}`",
+        f"- **Outgoing -> Target**: `{outgoing_agent} -> {target}`",
+    ]
+    if cp_md:
+        pack_sections.extend(["", "## Checkpoint Consensus", cp_md])
+    if attribution_md:
+        pack_sections.extend(["", "## Recent AI Attribution Trail", attribution_md])
+    pack_sections.extend(
+        [
+            "",
+            "## Git Status (`git status -sb`)",
+            f"```text\n{status_sb}\n```",
+            "",
+            "## Unstaged Diff (`git diff --stat`)",
+            f"```text\n{diff_stat}\n```",
+            "",
+            "## Staged Diff (`git diff --cached --stat`)",
+            f"```text\n{staged_stat}\n```",
+            "",
+            "## Recent Commits",
+            f"```text\n{recent_commits}\n```",
+        ]
+    )
+    if test_log_text:
+        pack_sections.extend(
+            [
+                "",
+                "## Latest Test / Verification Output (Redacted)",
+                f"```text\n{test_log_text}\n```",
+            ]
+        )
+
+    if handoff_is_short and transcript_slice:
+        pack_sections.extend(
+            [
+                "",
+                "## Fallback Session Transcript Slice (Auto-Extracted & Redacted)",
+                transcript_slice,
+            ]
+        )
+    elif transcript_slice:
+        pack_sections.extend(
+            [
+                "",
+                "## On-Demand Transcript Lookup",
+                "Detailed dialogue slice is cached at `.anticx/last-transcript.md` "
+                "(or query via MCP `read_handoff_transcript` / `takeover.py transcript`).",
+            ]
+        )
+
+    context_pack_path = anticx_dir / "context-pack.md"
+    context_pack_content = "\n".join(pack_sections) + "\n"
+    atomic_write_text(context_pack_path, context_pack_content)
+
+    if not handoff_path.is_file():
+        handoff_was_auto_created = True
+        auto_handoff_lines = [
+            "# Handoff Brief (Auto-Generated Fallback)",
+            "",
+            f"- **Worktree**: `{root}`",
+            f"- **Branch / HEAD**: `{branch}` @ `{head}`",
+            f"- **Direction**: `{outgoing_agent}` -> `{target}`",
+            "",
+            "## Current Progress & Decisions",
+            cp_md
+            if cp_md
+            else "- Auto-generated during low-quota / immediate handoff; see `.anticx/context-pack.md` for live repo snapshot and session transcript slice.",
+            "",
+            "## Remaining Work & Verification",
+            "- Inspect `.anticx/context-pack.md` and uncommitted changes, continue remaining implementation, run tests, and update this file and `.anticx/checkpoint.json`.",
+            "",
+        ]
+        atomic_write_text(handoff_path, "\n".join(auto_handoff_lines))
+
+    return {
+        "handoff_path": handoff_path,
+        "context_pack_path": context_pack_path,
+        "handoff_auto_created": handoff_was_auto_created,
+        "handoff_short_fallback": handoff_is_short and bool(transcript_slice),
+        "outgoing_agent": outgoing_agent,
+        "branch": branch,
+        "head": head,
+        "ledger": ledger,
+    }
+
+
+def build_delta_summary(root: Path, base_head: str | None, current_head: str) -> str:
+    sections: list[str] = []
+    if base_head and current_head and base_head != current_head and base_head != "UNBORN":
+        commit_log = git_output(root, ["log", "--oneline", f"{base_head}..{current_head}"])
+        diff_between = git_output(root, ["diff", "--stat", f"{base_head}..{current_head}"])
+        if commit_log:
+            sections.append(f"期间新增提交 ({base_head[:8]}..{current_head[:8]}):\n{commit_log}")
+        if diff_between:
+            sections.append(f"期间提交文件变更统计:\n{diff_between}")
+    status_sb = git_output(root, ["status", "-sb"])
+    unstaged = git_output(root, ["diff", "--stat"])
+    if status_sb:
+        sections.append(f"当前工作区状态:\n{status_sb}")
+    if unstaged:
+        sections.append(f"当前未提交改动:\n{unstaged}")
+    cp = load_checkpoint(root)
+    cp_md = format_checkpoint_markdown(cp)
+    if cp_md:
+        sections.append(f"最新 Checkpoint 共识:\n{cp_md}")
+    return "\n\n".join(sections)
+
+
+# ---------------------------------------------------------------------------
+# CLI Resolution & Command Builders
+# ---------------------------------------------------------------------------
 
 
 def resolve_executable(name: str, env: dict[str, str], env_var: str, fallbacks: list[Path]) -> Path | None:
@@ -84,7 +1452,12 @@ def valid_agy_model(model: str) -> bool:
 
 
 def build_agy_command(
-    parser: argparse.ArgumentParser, env: dict[str, str], explicit_model: str | None, prompt: str
+    parser: argparse.ArgumentParser,
+    env: dict[str, str],
+    explicit_model: str | None,
+    prompt: str,
+    *,
+    resume_session_id: str | None = None,
 ) -> tuple[list[str], str | None]:
     agy = resolve_agy_bin(env)
     if agy is None:
@@ -105,8 +1478,13 @@ def build_agy_command(
             parser.error("Choose a standalone Antigravity model ID.")
         try:
             listed = subprocess.run(
-                [str(agy), "models"], cwd=Path.home(), env=env, text=True,
-                capture_output=True, timeout=20, check=True,
+                [str(agy), "models"],
+                cwd=Path.home(),
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+                check=True,
             )
         except (OSError, subprocess.SubprocessError):
             parser.error("Cannot confirm the available Antigravity models.")
@@ -115,30 +1493,46 @@ def build_agy_command(
             parser.error("The selected Antigravity model or effort is unavailable.")
 
     cmd = [
-        str(agy), "--no-server", "--mode", "auto", "--sandbox",
-        "--settings", '{"useG1Credits":false,"modelProvider":""}',
+        str(agy),
+        "--no-server",
+        "--mode",
+        "auto",
+        "--sandbox",
+        "--settings",
+        '{"useG1Credits":false,"modelProvider":""}',
     ]
     if model is not None:
         cmd.extend(["--model", model])
+    if resume_session_id:
+        cmd.extend(["--resume", resume_session_id])
     cmd.extend(["--output-format", "json", "--print-timeout", "1200s", "-p", prompt])
     return cmd, model
 
 
 def build_codex_command(
-    parser: argparse.ArgumentParser, env: dict[str, str], explicit_model: str | None,
-    explicit_effort: str | None, prompt: str, last_message: Path
+    parser: argparse.ArgumentParser,
+    env: dict[str, str],
+    explicit_model: str | None,
+    explicit_effort: str | None,
+    prompt: str,
+    last_message: Path,
+    *,
+    resume_session_id: str | None = None,
 ) -> tuple[list[str], str | None]:
     codex = resolve_codex_bin(env)
     if codex is None:
         parser.error("Codex CLI is unavailable")
 
     cmd = [
-        str(codex), "exec",
-        "--sandbox", "workspace-write",
+        str(codex),
+        "exec",
+        "--sandbox",
+        "workspace-write",
         "--approve-for-me",
-        "--json",
-        "-o", str(last_message),
     ]
+    if resume_session_id:
+        cmd.extend(["resume", resume_session_id])
+    cmd.extend(["--json", "-o", str(last_message)])
     if explicit_model:
         cmd.extend(["--model", explicit_model])
     if explicit_effort:
@@ -147,26 +1541,461 @@ def build_codex_command(
     return cmd, explicit_model
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("handoff", type=Path)
+# ---------------------------------------------------------------------------
+# Background Supervisor Worker (Resume -> Fresh Fallback + Feed + Attribution)
+# ---------------------------------------------------------------------------
+
+
+def worktree_fingerprint(root: Path) -> tuple[str, str]:
+    return (
+        git_output(root, ["rev-parse", "HEAD"]),
+        git_output(root, ["status", "--porcelain", "-uno"]),
+    )
+
+
+def should_fallback_to_fresh(
+    exit_code: int,
+    combined_output: str,
+    before_fp: tuple[str, str],
+    after_fp: tuple[str, str],
+) -> bool:
+    if exit_code == 0:
+        return False
+    if QUOTA_ERROR_RE.search(combined_output):
+        return False
+    if before_fp == after_fp:
+        return True
+    return bool(RESUME_FALLBACK_ERROR_RE.search(combined_output))
+
+
+def agent_display_name(agent: str) -> str:
+    return "Antigravity" if agent == "agy" else "Codex"
+
+
+def run_worker(spec_path: Path) -> int:
+    spec = read_json_file(spec_path)
+    if not spec:
+        return 2
+
+    run_id = str(spec.get("run_id") or Path(spec["run_dir"]).name)
+    root = Path(spec["worktree"])
+    run_dir = Path(spec["run_dir"])
+    state_dir = Path(spec["state_dir"])
+    target = str(spec["target"])
+    from_agent = str(spec.get("from_agent") or ("codex" if target == "agy" else "agy"))
+    selected_model = spec.get("model")
+    start_head = str(spec.get("start_head") or git_output(root, ["rev-parse", "HEAD"]))
+    branch = str(spec.get("branch") or git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]))
+    result_path = Path(spec["result"])
+    diagnostics_path = Path(spec["diagnostics"])
+    run_json_path = run_dir / "run.json"
+    env = dict(spec.get("env") or os.environ)
+    started_ts = time.time()
+
+    win_lock_handle = None
+    if sys.platform == "win32" and msvcrt is not None and spec.get("lock_path"):
+        try:
+            win_lock_handle = Path(spec["lock_path"]).open("a+")
+            win_lock_handle.seek(0)
+            msvcrt.locking(win_lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return 2
+
+    try:
+        resume_cmd: list[str] | None = spec.get("resume_cmd")
+        fresh_cmd: list[str] = spec["fresh_cmd"]
+        resumed_sid: str | None = spec.get("resume_session_id")
+        final_mode = "resume" if resume_cmd else "fresh"
+        exit_code = 1
+
+        if resume_cmd:
+            before_fp = worktree_fingerprint(root)
+            resume_out = run_dir / "resume_attempt.stdout"
+            resume_err = run_dir / "resume_attempt.stderr"
+            with resume_out.open("w", encoding="utf-8") as out_h, resume_err.open("w", encoding="utf-8") as err_h:
+                proc = subprocess.run(
+                    resume_cmd,
+                    cwd=root,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_h,
+                    stderr=err_h,
+                    check=False,
+                )
+            exit_code = proc.returncode
+            after_fp = worktree_fingerprint(root)
+            out_txt = resume_out.read_text(encoding="utf-8", errors="replace") if resume_out.is_file() else ""
+            err_txt = resume_err.read_text(encoding="utf-8", errors="replace") if resume_err.is_file() else ""
+
+            if should_fallback_to_fresh(exit_code, f"{out_txt}\n{err_txt}", before_fp, after_fp):
+                final_mode = "fresh_fallback"
+                with diagnostics_path.open("a", encoding="utf-8") as diag_h:
+                    diag_h.write(
+                        f"[anticx] Resume of session {resumed_sid} failed (exit={exit_code}); "
+                        "falling back to fresh session with full handoff pack.\n"
+                    )
+                    if err_txt:
+                        diag_h.write(f"[anticx] Resume stderr:\n{err_txt}\n")
+                info = read_json_file(run_json_path) or {}
+                info["mode"] = final_mode
+                info["fallback_from_session"] = resumed_sid
+                atomic_write_json(run_json_path, info)
+
+                update_active_takeovers_feed(
+                    {
+                        "id": run_id,
+                        "pid": os.getpid(),
+                        "worktree": str(root),
+                        "repo_name": root.name,
+                        "branch": branch,
+                        "from_agent": from_agent,
+                        "target": target,
+                        "model": selected_model,
+                        "mode": final_mode,
+                        "state": "fallback",
+                        "summary": f"{agent_display_name(from_agent)} → {agent_display_name(target)}（回退新会话续跑中）",
+                    }
+                )
+
+                with result_path.open("w", encoding="utf-8") as out_h, diagnostics_path.open("a", encoding="utf-8") as err_h:
+                    proc2 = subprocess.run(
+                        fresh_cmd,
+                        cwd=root,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_h,
+                        stderr=err_h,
+                        check=False,
+                    )
+                exit_code = proc2.returncode
+            else:
+                shutil.move(str(resume_out), str(result_path))
+                with diagnostics_path.open("a", encoding="utf-8") as diag_h:
+                    if err_txt:
+                        diag_h.write(err_txt)
+        else:
+            with result_path.open("w", encoding="utf-8") as out_h, diagnostics_path.open("a", encoding="utf-8") as err_h:
+                proc = subprocess.run(
+                    fresh_cmd,
+                    cwd=root,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_h,
+                    stderr=err_h,
+                    check=False,
+                )
+            exit_code = proc.returncode
+
+        detected_sid = extract_run_session_id(target, run_dir) or (
+            resumed_sid if final_mode == "resume" else None
+        )
+        end_head = git_output(root, ["rev-parse", "HEAD"])
+        end_branch = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]) or branch
+        now = utc_now_iso()
+        duration_sec = round(max(0.0, time.time() - started_ts), 2)
+        touched_files = collect_touched_files(root, start_head, end_head)
+        commits_added: list[str] = []
+        if start_head and end_head and start_head != end_head and git_ref_exists(root, start_head):
+            commits_added = [
+                ln.strip()
+                for ln in git_output(root, ["log", "--oneline", f"{start_head}..{end_head}"]).splitlines()
+                if ln.strip()
+            ]
+
+        info = read_json_file(run_json_path) or {}
+        info["mode"] = final_mode
+        info["exit_code"] = exit_code
+        info["completed_at"] = now
+        info["duration_sec"] = duration_sec
+        info["files_touched"] = touched_files
+        if detected_sid:
+            info["session_id"] = detected_sid
+        if end_head:
+            info["end_head"] = end_head
+        atomic_write_json(run_json_path, info)
+
+        ledger = load_session_ledger(root, state_dir)
+        sessions = ledger.setdefault("sessions", {})
+        prev_entry = sessions.get(target) if isinstance(sessions.get(target), dict) else {}
+        updated_entry = dict(prev_entry)
+        if detected_sid:
+            updated_entry["session_id"] = detected_sid
+        elif final_mode == "fresh_fallback":
+            updated_entry.pop("session_id", None)
+        updated_entry["last_run_dir"] = str(run_dir)
+        if end_head:
+            updated_entry["head_at_handoff"] = end_head
+        updated_entry["updated_at"] = now
+        sessions[target] = updated_entry
+        save_session_ledger(root, ledger, state_dir)
+
+        append_attribution_event(
+            root,
+            {
+                "event": "takeover_completed",
+                "run_id": run_id,
+                "from_agent": from_agent,
+                "target": target,
+                "model": selected_model,
+                "mode": final_mode,
+                "session_id": detected_sid,
+                "exit_code": exit_code,
+                "duration_sec": duration_sec,
+                "start_head": start_head,
+                "end_head": end_head,
+                "commits_added": commits_added,
+                "files_touched": touched_files,
+            },
+        )
+
+        final_state = "completed" if exit_code == 0 else "failed"
+        status_word = "已完成" if exit_code == 0 else f"异常退出 (exit {exit_code})"
+        update_active_takeovers_feed(
+            {
+                "id": run_id,
+                "pid": os.getpid(),
+                "worktree": str(root),
+                "repo_name": root.name,
+                "branch": end_branch,
+                "from_agent": from_agent,
+                "target": target,
+                "model": selected_model,
+                "mode": final_mode,
+                "state": final_state,
+                "exit_code": exit_code,
+                "completed_at": now,
+                "files_touched_count": len(touched_files),
+                "commits_count": len(commits_added),
+                "summary": f"{agent_display_name(from_agent)} → {agent_display_name(target)} {status_word}",
+            }
+        )
+
+        return exit_code
+    finally:
+        if win_lock_handle is not None:
+            try:
+                win_lock_handle.seek(0)
+                msvcrt.locking(win_lock_handle.fileno(), msvcrt.LK_UNLCK, 1)
+                win_lock_handle.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Subcommands: checkpoint / transcript / review-pack / history / pack / takeover
+# ---------------------------------------------------------------------------
+
+
+def cmd_checkpoint(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="takeover.py checkpoint", description="Read or update .anticx/checkpoint.json")
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    get_p = sub.add_parser("get", help="Read current worktree checkpoint")
+    get_p.add_argument("--worktree", type=Path, help="Optional worktree path")
+
+    upd_p = sub.add_parser("update", help="Update current worktree checkpoint")
+    upd_p.add_argument("--worktree", type=Path, help="Optional worktree path")
+    upd_p.add_argument("--status", help="One-line current status summary")
+    upd_p.add_argument(
+        "--decision",
+        action="append",
+        default=[],
+        help="Decision item (auto-numbered D-001 or explicit D-xxx: ...)",
+    )
+    upd_p.add_argument("--blocker", action="append", default=None, help="Open blocker item (repeatable)")
+    upd_p.add_argument("--clear-blockers", action="store_true", help="Clear existing blockers")
+    upd_p.add_argument("--verify-cmd", action="append", default=None, help="Verification command (repeatable)")
+    upd_p.add_argument("--base-ref", help="Optional base commit/ref override for blind review packs")
+    upd_p.add_argument("--by", default="agent", help="Author agent identifier (codex, agy, gemini)")
+
+    args = parser.parse_args(argv)
+    if not is_auto_orchestration_enabled():
+        parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 协作状态读写。\n")
+
+    root = resolve_git_root(args.worktree)
+    if args.action == "get":
+        snap = get_checkpoint_snapshot(root, include_git_status=True)
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        return 0
+
+    updated = update_checkpoint_data(
+        root,
+        status=args.status,
+        decisions=args.decision,
+        blockers=args.blocker,
+        clear_blockers=args.clear_blockers,
+        verify_commands=args.verify_cmd,
+        base_ref=args.base_ref,
+        author=args.by,
+    )
+    print(json.dumps(updated, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_transcript(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="takeover.py transcript",
+        description="Read budgeted, secret-redacted handoff conversation transcript slice on demand",
+    )
+    parser.add_argument("--worktree", type=Path, help="Optional worktree path")
     parser.add_argument(
-        "--target", choices=("agy", "codex"), default="agy",
+        "--source",
+        choices=("auto", "cached", "codex", "agy", "last_run"),
+        default="auto",
+        help="Transcript source (default: auto)",
+    )
+    parser.add_argument("--query", help="Optional keyword filter across conversation turns")
+    parser.add_argument("--tail-turns", type=int, default=10, help="Number of recent turns to include")
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_TRANSCRIPT_BUDGET, help="Character budget")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    args = parser.parse_args(argv)
+
+    if not is_auto_orchestration_enabled():
+        parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 会话回溯。\n")
+
+    root = resolve_git_root(args.worktree)
+    info = collect_transcript_for_worktree(
+        root,
+        source=args.source,
+        max_chars=max(500, min(args.max_chars, 48000)),
+        tail_turns=max(1, min(args.tail_turns, 50)),
+        query=args.query,
+    )
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+    else:
+        print(info.get("transcript") or "(no transcript found)")
+    return 0
+
+
+def cmd_review_pack(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="takeover.py review-pack",
+        description="Generate an Orca-style blind review pack anchored at base_head without coder chat bias",
+    )
+    parser.add_argument("--worktree", type=Path, help="Optional worktree path")
+    parser.add_argument("--base-ref", help="Optional base git ref override (defaults to checkpoint base_head)")
+    parser.add_argument("--goal", help="Optional task goal / acceptance criteria summary")
+    parser.add_argument("--max-diff-chars", type=int, default=DEFAULT_REVIEW_DIFF_BUDGET, help="Diff character budget")
+    parser.add_argument("--no-save", action="store_true", help="Do not write .anticx/review-pack.md")
+    parser.add_argument("--json", action="store_true", help="Output JSON metadata and pack")
+    args = parser.parse_args(argv)
+
+    if not is_auto_orchestration_enabled():
+        parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 盲审打包。\n")
+
+    root = resolve_git_root(args.worktree)
+    res = build_blind_review_pack(
+        root,
+        base_ref=args.base_ref,
+        goal=args.goal,
+        max_diff_chars=max(1000, min(args.max_diff_chars, 80000)),
+        save_file=not args.no_save,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res["review_pack"])
+    return 0
+
+
+def cmd_history(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="takeover.py history",
+        description="Inspect AI attribution & takeover timeline (.anticx/history.jsonl)",
+    )
+    parser.add_argument("--worktree", type=Path, help="Optional worktree path")
+    parser.add_argument("--limit", type=int, default=20, help="Maximum recent events to show")
+    parser.add_argument("--json", action="store_true", help="Output JSON array")
+    args = parser.parse_args(argv)
+
+    if not is_auto_orchestration_enabled():
+        parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 归属历史查询。\n")
+
+    root = resolve_git_root(args.worktree)
+    records = read_attribution_history(root, limit=max(1, min(args.limit, 200)))
+    if args.json:
+        print(json.dumps(records, ensure_ascii=False, indent=2))
+    else:
+        md = format_attribution_markdown(records)
+        print(md or "(no attribution history recorded yet)")
+    return 0
+
+
+def cmd_pack(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="takeover.py pack",
+        description="Pack worktree Git snapshot, checkpoint, and fallback transcript without launching takeover",
+    )
+    parser.add_argument("handoff", nargs="?", type=Path, help="Optional handoff Markdown path (defaults to .anticx/handoff.md)")
+    parser.add_argument("--target", choices=("agy", "codex"), default="agy")
+    parser.add_argument("--test-output", type=Path, help="Optional path to latest test output log")
+    parser.add_argument("--source-session", help="Optional outgoing session ID to record for delta resume")
+    args = parser.parse_args(argv)
+
+    if not is_auto_orchestration_enabled():
+        parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 上下文打包。\n")
+
+    root = resolve_git_root()
+    try:
+        state_dir = state_base_dir()
+    except RuntimeError as exc:
+        parser.exit(2, f"{exc}\n")
+    try:
+        packed = pack_worktree_context(
+            root,
+            handoff_arg=args.handoff,
+            target=args.target,
+            test_output_path=args.test_output,
+            source_session_override=args.source_session,
+            state_dir=state_dir,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    print(
+        json.dumps(
+            {
+                "worktree": str(root),
+                "handoff": str(packed["handoff_path"]),
+                "context_pack": str(packed["context_pack_path"]),
+                "handoff_auto_created": packed["handoff_auto_created"],
+                "handoff_short_fallback": packed["handoff_short_fallback"],
+                "branch": packed["branch"],
+                "head": packed["head"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def run_takeover_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "handoff",
+        nargs="?",
+        type=Path,
+        help="Optional handoff Markdown inside the worktree (defaults to .anticx/handoff.md with auto-packing).",
+    )
+    parser.add_argument(
+        "--target",
+        choices=("agy", "codex"),
+        default="agy",
         help="Target coding agent to take over the worktree (default: agy).",
     )
     parser.add_argument("--model", help="Optional model override; otherwise uses AI Quota Meter selection.")
     parser.add_argument("--effort", help="Optional reasoning effort override for Codex takeover.")
-    args = parser.parse_args()
+    parser.add_argument("--test-output", type=Path, help="Optional file containing recent test output to pack.")
+    parser.add_argument("--source-session", help="Optional outgoing session ID to record for later resume.")
+    parser.add_argument("--resume-session", help="Explicit target session ID to resume with delta handoff.")
+    parser.add_argument("--no-resume", action="store_true", help="Force a fresh session instead of resuming.")
+    args = parser.parse_args(argv)
 
     if not is_auto_orchestration_enabled():
         parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 接力。\n")
 
-    root = Path(subprocess.check_output(
-        ["git", "rev-parse", "--show-toplevel"], text=True,
-    ).strip()).resolve()
-    handoff = args.handoff.resolve(strict=True)
-    if root not in handoff.parents or not handoff.is_file():
-        parser.error("The handoff Markdown must be inside the current task worktree")
+    root = resolve_git_root()
 
     env = os.environ.copy()
     runtime_path = Path(__file__).resolve().with_name("runtime-path")
@@ -175,56 +2004,252 @@ def main():
     for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         env.pop(key, None)
 
-    state = Path(tempfile.gettempdir()) / f"agentbridge-takeovers-{os.getuid()}"
-    state.mkdir(mode=0o700, exist_ok=True)
-    status = state.stat()
-    if state.is_symlink() or status.st_uid != os.getuid() or status.st_mode & 0o077:
-        parser.exit(2, "The local takeover log directory is not private.\n")
-    scope = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
-    with (state / f"{scope}.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.exit(2, "Another takeover is still running in this worktree.\n")
+    try:
+        state = state_base_dir()
+    except RuntimeError as exc:
+        parser.exit(2, f"{exc}\n")
 
-        run_dir = state / uuid.uuid4().hex
+    scope = worktree_scope(root)
+    lock_path = state / f"{scope}.lock"
+    with lock_path.open("a+") as lock:
+        if os.name == "posix" and fcntl is not None:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                parser.exit(2, "Another takeover is still running in this worktree.\n")
+        elif sys.platform == "win32" and msvcrt is not None:
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                parser.exit(2, "Another takeover is still running in this worktree.\n")
+
+        try:
+            packed = pack_worktree_context(
+                root,
+                handoff_arg=args.handoff,
+                target=args.target,
+                test_output_path=args.test_output,
+                source_session_override=args.source_session,
+                state_dir=state,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        handoff: Path = packed["handoff_path"]
+        context_pack: Path = packed["context_pack_path"]
+        outgoing_agent: str = packed["outgoing_agent"]
+        branch: str = packed["branch"]
+        current_head: str = packed["head"]
+        ledger: dict[str, Any] = packed["ledger"]
+
+        target_entry = ledger.get("sessions", {}).get(args.target)
+        saved_sid = (
+            target_entry.get("session_id")
+            if isinstance(target_entry, dict) and isinstance(target_entry.get("session_id"), str)
+            else None
+        )
+        base_head = (
+            target_entry.get("head_at_handoff")
+            if isinstance(target_entry, dict) and isinstance(target_entry.get("head_at_handoff"), str)
+            else None
+        )
+        resume_sid = None if args.no_resume else (args.resume_session or saved_sid)
+
+        run_id = uuid.uuid4().hex
+        run_dir = state / run_id
         run_dir.mkdir(mode=0o700)
         result = run_dir / ("result.jsonl" if args.target == "codex" else "result.json")
         diagnostics = run_dir / "stderr.log"
         summary = run_dir / "last_message.txt"
-        relative = handoff.relative_to(root)
-        prompt = (
-            f"阅读 AGENTS.md 和交接记录 {relative.as_posix()}。"
+
+        rel_handoff = handoff.relative_to(root).as_posix()
+        rel_pack = context_pack.relative_to(root).as_posix()
+
+        full_prompt = (
+            f"阅读 AGENTS.md、交接记录 {rel_handoff} 以及自动上下文快照 {rel_pack}"
+            "（若存在 .anticx/checkpoint.json 一并核对，细节不明时可按需读取 .anticx/last-transcript.md 或调用 read_handoff_transcript）。"
             "核对分支、HEAD 和已有改动，在交接授权的项目范围内继续剩余工作。"
-            "保留已有修改，按项目约定执行相关测试，将实际进度和验证结果及时写回交接记录。"
+            "保留已有修改，按项目约定执行相关测试，将实际进度、关键决策和验证结果及时写回交接记录与 .anticx/checkpoint.json。"
             "直接使用当前配置的模型执行，避免在接管进程内再次套娃派发其他写入方。"
             "交付前汇总剩余的阻塞和检查结果。"
         )
+
         if args.target == "codex":
-            cmd, selected_model = build_codex_command(
-                parser, env, args.model, args.effort, prompt, summary,
+            fresh_cmd, selected_model = build_codex_command(
+                parser, env, args.model, args.effort, full_prompt, summary
             )
         else:
-            cmd, selected_model = build_agy_command(parser, env, args.model, prompt)
+            fresh_cmd, selected_model = build_agy_command(parser, env, args.model, full_prompt)
 
-        with result.open("x") as stdout, diagnostics.open("x") as stderr:
-            child = subprocess.Popen(
-                cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
-                stderr=stderr, start_new_session=True, pass_fds=(lock.fileno(),),
+        resume_cmd: list[str] | None = None
+        if resume_sid:
+            delta_summary = build_delta_summary(root, base_head, current_head)
+            delta_prompt = (
+                f"写入权已切回当前会话。请结合交接记录 {rel_handoff} 与实时快照 {rel_pack} 继续剩余工作"
+                "（如需上一任对话细节可按需查看 .anticx/last-transcript.md 或调用 read_handoff_transcript）。\n\n"
+                f"{delta_summary}\n\n"
+                "保留已有改动，执行相关测试，将进度与决策更新至交接记录及 .anticx/checkpoint.json，避免套娃派发其他写入方。"
             )
-        info = {
-            "pid": child.pid,
-            "target": args.target,
+            if args.target == "codex":
+                resume_cmd, _ = build_codex_command(
+                    parser,
+                    env,
+                    args.model,
+                    args.effort,
+                    delta_prompt,
+                    summary,
+                    resume_session_id=resume_sid,
+                )
+            else:
+                resume_cmd, _ = build_agy_command(
+                    parser,
+                    env,
+                    args.model,
+                    delta_prompt,
+                    resume_session_id=resume_sid,
+                )
+
+        result.touch()
+        diagnostics.touch()
+
+        worker_spec = {
+            "run_id": run_id,
             "worktree": str(root),
+            "branch": branch,
+            "start_head": current_head,
+            "from_agent": outgoing_agent,
+            "model": selected_model,
+            "state_dir": str(state),
+            "run_dir": str(run_dir),
+            "lock_path": str(lock_path),
+            "target": args.target,
+            "result": str(result),
+            "diagnostics": str(diagnostics),
+            "resume_session_id": resume_sid,
+            "resume_cmd": resume_cmd,
+            "fresh_cmd": fresh_cmd,
+            "env": env,
+        }
+        spec_path = run_dir / "worker_spec.json"
+        atomic_write_json(spec_path, worker_spec)
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": root,
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+            popen_kwargs["pass_fds"] = (lock.fileno(),)
+        elif sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+
+        child = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--_worker", str(spec_path)],
+            **popen_kwargs,
+        )
+
+        mode = "resume" if resume_cmd else "fresh"
+        info: dict[str, Any] = {
+            "id": run_id,
+            "pid": child.pid,
+            "from_agent": outgoing_agent,
+            "target": args.target,
+            "mode": mode,
+            "worktree": str(root),
+            "branch": branch,
+            "start_head": current_head,
             "handoff": str(handoff),
+            "context_pack": str(context_pack),
+            "handoff_auto_created": packed["handoff_auto_created"],
             "model": selected_model,
             "result": str(result),
             "diagnostics": str(diagnostics),
         }
+        if resume_sid:
+            info["resume_session_id"] = resume_sid
         if args.target == "codex":
             info["last_message"] = str(summary)
-        (run_dir / "run.json").write_text(json.dumps(info) + "\n", encoding="utf-8")
-        print(json.dumps(info))
+
+        atomic_write_json(run_dir / "run.json", info)
+
+        append_attribution_event(
+            root,
+            {
+                "event": "handoff_started",
+                "run_id": run_id,
+                "from_agent": outgoing_agent,
+                "target": args.target,
+                "model": selected_model,
+                "mode": mode,
+                "start_head": current_head,
+                "dirty_files_at_handoff": collect_touched_files(root, None, None),
+            },
+        )
+
+        mode_label = "增量续跑中" if mode == "resume" else "新会话运行中"
+        update_active_takeovers_feed(
+            {
+                "id": run_id,
+                "pid": child.pid,
+                "worktree": str(root),
+                "repo_name": root.name,
+                "branch": branch,
+                "from_agent": outgoing_agent,
+                "target": args.target,
+                "model": selected_model,
+                "mode": mode,
+                "state": "running",
+                "exit_code": None,
+                "completed_at": None,
+                "summary": f"{agent_display_name(outgoing_agent)} → {agent_display_name(args.target)}（{mode_label}）",
+            }
+        )
+
+        ledger["last_handoff"] = {
+            "run_id": run_id,
+            "target": args.target,
+            "mode": mode,
+            "head_commit": current_head,
+            "run_dir": str(run_dir),
+            "timestamp": utc_now_iso(),
+        }
+        t_sessions = ledger.setdefault("sessions", {})
+        t_prev = t_sessions.get(args.target) if isinstance(t_sessions.get(args.target), dict) else {}
+        t_updated = dict(t_prev)
+        t_updated["last_run_dir"] = str(run_dir)
+        t_updated["head_at_handoff"] = current_head
+        t_updated["updated_at"] = utc_now_iso()
+        if resume_sid:
+            t_updated["session_id"] = resume_sid
+        t_sessions[args.target] = t_updated
+        save_session_ledger(root, ledger, state)
+
+        print(json.dumps(info, ensure_ascii=False))
+        return 0
+
+
+def main() -> None:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--_worker":
+        sys.exit(run_worker(Path(sys.argv[2])))
+    if len(sys.argv) >= 2 and sys.argv[1] == "checkpoint":
+        sys.exit(cmd_checkpoint(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "transcript":
+        sys.exit(cmd_transcript(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] in {"review-pack", "review_pack"}:
+        sys.exit(cmd_review_pack(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "history":
+        sys.exit(cmd_history(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "pack":
+        sys.exit(cmd_pack(sys.argv[2:]))
+    sys.exit(run_takeover_cli(sys.argv[1:]))
 
 
 if __name__ == "__main__":

@@ -1,28 +1,33 @@
 # AI 额度 Windows 版
 
-解压 Windows x64 发行包后，启动 `AIQuotaMeter.exe`，再点任务栏右下角的三色图标。三个色条依次对应 Codex、Gemini 和 Antigravity。鼠标悬停可以看各自的最低剩余百分比。点开面板可以查看额度窗口、模型组和本地时间的重置时间。工具每五分钟检查一次，也可以点「刷新」。
+解压 Windows x64 发行包后启动 `AIQuotaMeter.exe`（或在仓库根目录运行 `.\Install.ps1` 一键安装），点击任务栏右下角的三色托盘图标。三个色条依次对应 Codex、Gemini 和 Antigravity；鼠标悬停可查看各自最低剩余百分比及活跃接力状态。点开面板可切换「自动编排」总开关、监控后台接力进度、查看额度窗口与本地重置时间，并统一配置默认模型与推理档位。额度每 5 分钟自动检查一次，也可点击「刷新」或按 `Ctrl+R`。
 
 ## 连接额度来源
 
 | 应用 | 初次使用 |
 | --- | --- |
-| Codex | 安装 Windows 本机 Codex CLI 并用 ChatGPT 账号登录。工具使用 App Server 查询账号额度和模型。 |
-| Gemini | 在 Gemini 桌面版或 Chrome、Edge 中打开已登录的「用量限制」页面。工具尝试通过 Windows UI Automation 读取打开的页面。若客户端没有提供可读文本，在用量页复制含 5 小时和每周读数的内容，然后点「读取剪贴板」。 |
+| Codex | 安装 Windows 本机 Codex CLI 并用 ChatGPT 账号登录。工具通过 App Server 查询账号额度和模型。 |
+| Gemini | 在 Gemini 桌面版或 Chrome、Edge 中打开已登录的「用量限制」页面。工具尝试通过 Windows UI Automation 自动读取页面；若客户端未暴露可读文本，复制含 5 小时和每周读数的内容后点击「读取剪贴板」。 |
 | Antigravity | 安装 Windows 版 Antigravity CLI，运行 `agy login` 后刷新。工具通过 `agy usage --json` 读取各模型组的剩余量和重置时间。 |
 
-Gemini 聊天额度来自用量限制页。Gemini 的协作模型目录来自 Antigravity CLI 的 `agy models`，需要单独登录该 CLI。页面关闭后，面板会注明最后一次成功读取的时间。
+## 自动编排开关与后台接力监控
 
-## 默认模型和推理档位
+- **自动编排开关**：位于托盘面板顶部（及右键菜单），状态保存在 `%LOCALAPPDATA%\AI Quota Meter\auto-orchestration`（`on`/`off`，默认关闭）。仅开启时才允许 AntiCX 技能、`takeover.py`、`Start-Antigravity.ps1` 与 `bridge.mjs` 执行跨 Agent 协作与接力。
+- **后台接力实时状态与气泡通知**：工具每 3 秒轻量检查 `%LOCALAPPDATA%\AI Quota Meter\active-takeovers.json` 与进程存活状态：
+  - 有活跃接力时托盘悬停文本自动前置 `⇄ ·` 指示符，面板顶部展示 **「后台接力」** 状态卡片（仓库与分支、交接方向、`运行中…` / `增量续跑中…` / `回退新会话…` / `已完成` / `失败` / `已中断` 及「清除已完成」按钮）；
+  - 后台接力完成或异常退出时，自动弹出 Windows 系统托盘气泡通知。
 
-- **Codex** 选中后，工具通过 App Server 更新用户级配置中的模型和推理档位。新会话使用它们作为默认值。
-- **Gemini** 的选择用于 Codex 发起的 Gemini 委派。Windows 端需要已有本地 Node AgentBridge MCP。运行 `AgentBridge\Connect-Codex.ps1` 并重新打开 Codex 一次，后续调用会实时读取托盘选择。单次调用显式传入的型号优先。脚本会保留 AgentBridge 已有的环境配置和权限。
-- **Antigravity** 的选择用于通过 `AgentBridge\Start-Antigravity.ps1` 发起的 CLI 任务。在项目目录中使用此脚本替代 `agy`，它会带上所选型号和档位；显式指定 `--model` 或 `--effort` 时使用本次参数。
+## 默认模型、推理档位与 AgentBridge MCP
 
-三个选择器均按账号实际返回的型号列出支持的档位。Gemini 和 Antigravity 的选择独立保存在 `%LOCALAPPDATA%\AI Quota Meter`。
+- **Codex**：选中后通过 App Server 更新用户级配置中的模型和推理档位，供新会话与接力默认沿用。
+- **Gemini**：保存在 `%LOCALAPPDATA%\AI Quota Meter\gemini-model`。
+  - 直接将 MCP 配置指向 `AgentBridge\bridge.mjs`，即可零依赖独立使用 `get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack` 四个免污染上下文与结构化盲审工具；
+  - 若本机已安装 Node AgentBridge MCP，运行 `AgentBridge\Connect-Codex.ps1` 并重启一次客户端，即可自动合并 `ask_agy`、`ask_codex` 等跨端工具并实时读取托盘模型选择。
+- **Antigravity**：保存在 `%LOCALAPPDATA%\AI Quota Meter\antigravity-model`，供 `takeover.py --target agy` 与 `AgentBridge\Start-Antigravity.ps1` 实时读取（单次显式传入 `--model` 或 `--effort` 优先）。
 
-## 从源码构建
+## 从源码构建与自检
 
-在 Windows 安装 .NET 10 SDK。从本目录运行 `Publish.ps1` 生成 x64 自包含程序，输出到 `..\build\windows\win-x64`。ARM64 可用 `Publish.ps1 -Runtime win-arm64`。成品包含 .NET 运行时。
+在 Windows 安装 .NET 10 SDK。从本目录运行 `Checks` 验证解析器、偏好开关与后台接力死进程收敛逻辑，再运行 `Publish.ps1` 生成 x64 自包含程序（输出到 `..\build\windows\win-x64`，ARM64 可加 `-Runtime win-arm64`）：
 
 ```powershell
 dotnet run --project .\Checks\Quota.Checks.csproj

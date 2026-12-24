@@ -19,6 +19,8 @@ internal sealed class QuotaPanel : Form
     private static readonly Color Muted = Dark ? Color.FromArgb(168, 181, 196) : Color.FromArgb(74, 88, 104);
     private static readonly Color Rule = Dark ? Color.FromArgb(58, 68, 80) : Color.FromArgb(211, 221, 231);
     private static readonly Color Low = Dark ? Color.FromArgb(255, 178, 128) : Color.FromArgb(161, 58, 21);
+    private static readonly Color Ok = Dark ? Color.FromArgb(108, 214, 158) : Color.FromArgb(27, 118, 68);
+    private static readonly Color Active = Dark ? Color.FromArgb(116, 175, 255) : Color.FromArgb(22, 92, 188);
 
     private readonly TableLayoutPanel root = Stack();
     private readonly Panel viewport = new() { AutoScroll = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
@@ -37,6 +39,7 @@ internal sealed class QuotaPanel : Form
     public event Action? RefreshRequested;
     public event Action<Provider, ModelOption?, Effort?>? ModelRequested;
     public event Action<bool>? AutoOrchestrationChanged;
+    public event Action? ClearTakeoversRequested;
     public event Action? ImportRequested;
     public event Action? ExitRequested;
 
@@ -125,7 +128,7 @@ internal sealed class QuotaPanel : Form
     }
 
     public void Render(IReadOnlyDictionary<Provider, PanelEntry> state, bool busy, DateTimeOffset? checkedAt,
-        bool autoOrchestration, string? orchestrationStatus = null)
+        bool autoOrchestration, string? orchestrationStatus = null, IReadOnlyList<TakeoverItem>? takeovers = null)
     {
         var scroll = -viewport.AutoScrollPosition.Y;
         syncingToggle = true;
@@ -141,11 +144,44 @@ internal sealed class QuotaPanel : Form
         foreach (var old in details.Controls.Cast<Control>().ToArray()) old.Dispose();
         details.RowStyles.Clear();
         details.RowCount = 0;
+        if (takeovers is { Count: > 0 })
+            Add(details, TakeoverCard(takeovers));
         foreach (var provider in Enum.GetValues<Provider>())
             Add(details, Card(provider, state[provider], busy));
         details.ResumeLayout(performLayout: true);
         if (Visible && !anchor.IsEmpty) Place(anchor);
         viewport.AutoScrollPosition = new Point(0, scroll);
+    }
+
+    private Control TakeoverCard(IReadOnlyList<TakeoverItem> takeovers)
+    {
+        var card = Stack();
+        card.BackColor = Surface;
+        card.Padding = new Padding(12, 8, 12, 8);
+        card.Margin = new Padding(0, 0, 0, 8);
+        var head = Pair();
+        head.Controls.Add(Label("后台接力", bold: true), 0, 0);
+        if (takeovers.Any(item => item.IsTerminal))
+        {
+            var clear = Button("清除已完成");
+            clear.Click += (_, _) => ClearTakeoversRequested?.Invoke();
+            head.Controls.Add(clear, 1, 0);
+        }
+        Add(card, head);
+        foreach (var item in takeovers)
+        {
+            var row = Pair();
+            var left = Stack();
+            var repoTitle = string.IsNullOrEmpty(item.Branch) ? item.RepoName : $"{item.RepoName} · {item.Branch}";
+            Add(left, Label(repoTitle, bold: true));
+            Add(left, Label(item.DirectionLabel, muted: true));
+            row.Controls.Add(left, 0, 0);
+            var badge = Label(item.StateBadge, bold: true);
+            badge.ForeColor = item.IsActive ? Active : item.State == "completed" ? Ok : Low;
+            row.Controls.Add(badge, 1, 0);
+            Add(card, row);
+        }
+        return card;
     }
 
     private Control Card(Provider provider, PanelEntry entry, bool busy)

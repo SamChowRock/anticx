@@ -62,6 +62,89 @@ public sealed record ModelCatalog(IReadOnlyList<ModelOption> Options, ModelSelec
         new([], selection ?? new(null, null), status);
 }
 
+public sealed record TakeoverItem(string Id, int? Pid, string RepoName, string Branch,
+    string FromAgent, string Target, string? Model, string Mode, string State,
+    int? ExitCode = null, DateTimeOffset? UpdatedAt = null)
+{
+    public bool IsActive => State is "running" or "fallback";
+    public bool IsTerminal => State is "completed" or "failed" or "interrupted";
+    public string DirectionLabel => $"{AgentName(FromAgent)} → {AgentName(Target)}";
+
+    public string StateBadge => State switch
+    {
+        "running" => Mode == "resume" ? "增量续跑中…" : "运行中…",
+        "fallback" => "回退新会话…",
+        "completed" => "已完成",
+        "failed" => ExitCode is { } code ? $"失败 ({code})" : "失败",
+        "interrupted" => "已中断",
+        _ => State
+    };
+
+    private static string AgentName(string raw) => raw.ToLowerInvariant() switch
+    {
+        "agy" or "antigravity" => "Antigravity",
+        "codex" => "Codex",
+        _ => raw
+    };
+}
+
+public static class TakeoverParsers
+{
+    public static IReadOnlyList<TakeoverItem> Parse(JsonElement root, DateTimeOffset now,
+        Func<int, bool>? isPidAlive = null, int maxDisplay = 3)
+    {
+        var items = new List<TakeoverItem>();
+        foreach (var raw in root.Field("items").Items())
+        {
+            if (raw.Field("id").Text() is not { Length: > 0 } id) continue;
+            var pid = raw.Field("pid").Number() is { } p && p > 0 ? (int?)p : null;
+            var state = (raw.Field("state").Text() ?? "running").ToLowerInvariant();
+            if (state is "running" or "fallback" && pid is { } procId && isPidAlive is not null && !isPidAlive(procId))
+                state = "interrupted";
+
+            var timestampText = raw.Field("completed_at").Text()
+                ?? raw.Field("updated_at").Text()
+                ?? raw.Field("started_at").Text();
+            DateTimeOffset? updatedAt = timestampText is not null
+                && DateTimeOffset.TryParse(timestampText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
+                ? parsed : null;
+
+            if (state is "completed" or "failed" or "interrupted"
+                && updatedAt is { } ts && (now - ts) > TimeSpan.FromHours(6))
+                continue;
+
+            var repo = raw.Field("repo_name").Text()?.Trim();
+            if (string.IsNullOrEmpty(repo))
+            {
+                var wt = raw.Field("worktree").Text();
+                repo = !string.IsNullOrEmpty(wt) ? Path.GetFileName(wt.TrimEnd('\\', '/')) : "worktree";
+            }
+            var target = raw.Field("target").Text() ?? "agy";
+            var fromAgent = raw.Field("from_agent").Text() ?? (target == "agy" ? "codex" : "agy");
+            var exitCode = raw.Field("exit_code").Number() is { } ec ? (int?)ec : null;
+
+            items.Add(new TakeoverItem(
+                id,
+                pid,
+                repo!,
+                raw.Field("branch").Text() ?? "",
+                fromAgent,
+                target,
+                raw.Field("model").Text(),
+                raw.Field("mode").Text() ?? "fresh",
+                state,
+                exitCode,
+                updatedAt));
+        }
+
+        return items
+            .OrderByDescending(item => item.IsActive)
+            .ThenByDescending(item => item.UpdatedAt ?? DateTimeOffset.MinValue)
+            .Take(Math.Max(1, maxDisplay))
+            .ToArray();
+    }
+}
+
 public static partial class Catalogs
 {
     private static readonly HashSet<string> Efforts = ["none", "minimal", "low", "medium",

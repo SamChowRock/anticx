@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
@@ -68,13 +69,78 @@ public sealed class Preferences
 {
     public string DirectoryPath { get; }
 
-    public Preferences(string? directory = null) => DirectoryPath = directory ?? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AI Quota Meter");
+    public Preferences(string? directory = null) => DirectoryPath = directory
+        ?? (Environment.GetEnvironmentVariable("ANTICX_PREFERENCES_DIR") is { Length: > 0 } envDir ? envDir : null)
+        ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AI Quota Meter");
 
     private string ModelPath(Provider provider) => Path.Combine(DirectoryPath,
         provider == Provider.Gemini ? "gemini-model" : "antigravity-model");
 
     private string AutoOrchestrationPath => Path.Combine(DirectoryPath, "auto-orchestration");
+    public string ActiveTakeoversPath => Path.Combine(DirectoryPath, "active-takeovers.json");
+
+    public static bool IsProcessAlive(int pid)
+    {
+        if (pid <= 0) return false;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            return !proc.HasExited;
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return true; }
+    }
+
+    public IReadOnlyList<TakeoverItem> ReadTakeovers(DateTimeOffset? now = null, Func<int, bool>? isPidAlive = null)
+    {
+        try
+        {
+            if (!File.Exists(ActiveTakeoversPath)) return [];
+            using var doc = JsonDocument.Parse(File.ReadAllText(ActiveTakeoversPath));
+            return TakeoverParsers.Parse(doc.RootElement, now ?? DateTimeOffset.UtcNow, isPidAlive ?? IsProcessAlive);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return [];
+        }
+    }
+
+    public void ClearFinishedTakeovers(Func<int, bool>? isPidAlive = null)
+    {
+        try
+        {
+            if (!File.Exists(ActiveTakeoversPath)) return;
+            using var doc = JsonDocument.Parse(File.ReadAllText(ActiveTakeoversPath));
+            var checker = isPidAlive ?? IsProcessAlive;
+            var activeRaw = doc.RootElement.Field("items").Items()
+                .Where(item =>
+                {
+                    var st = (item.Field("state").Text() ?? "").ToLowerInvariant();
+                    if (st is not ("running" or "fallback")) return false;
+                    return item.Field("pid").Number() is { } p && p > 0 && checker((int)p);
+                })
+                .Select(item => JsonSerializer.Deserialize<JsonElement>(item.GetRawText()))
+                .ToArray();
+
+            var updated = JsonSerializer.Serialize(new
+            {
+                version = 1,
+                updated_at = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                items = activeRaw
+            }, new JsonSerializerOptions { WriteIndented = true });
+
+            Directory.CreateDirectory(DirectoryPath);
+            var temporary = Path.Combine(DirectoryPath, $"{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(temporary, updated + "\n", new UTF8Encoding(false));
+                File.Move(temporary, ActiveTakeoversPath, overwrite: true);
+            }
+            finally { File.Delete(temporary); }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+    }
 
     public bool ReadAutoOrchestration()
     {

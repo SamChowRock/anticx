@@ -1,6 +1,7 @@
 ﻿param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AgyArguments)
 $ErrorActionPreference = 'Stop'
-$toggle = Join-Path $env:LOCALAPPDATA 'AI Quota Meter\auto-orchestration'
+$prefDir = if ($env:ANTICX_PREFERENCES_DIR) { $env:ANTICX_PREFERENCES_DIR } else { Join-Path $env:LOCALAPPDATA 'AI Quota Meter' }
+$toggle = Join-Path $prefDir 'auto-orchestration'
 $enabled = $false
 if (Test-Path -LiteralPath $toggle -PathType Leaf) {
     $value = (Get-Content -Raw -LiteralPath $toggle).Trim().ToLowerInvariant()
@@ -12,7 +13,7 @@ if (-not $enabled) {
 $agy = Get-Command agy.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $binary = if ($agy) { $agy.Source } else { Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Install and sign in to Antigravity CLI first.' }
-$default = Join-Path $env:LOCALAPPDATA 'AI Quota Meter\antigravity-model'
+$default = Join-Path $prefDir 'antigravity-model'
 $explicit = $AgyArguments | Where-Object { $_ -match '^--(?:model|effort)(?:=|$)' }
 if (-not $explicit -and (Test-Path -LiteralPath $default -PathType Leaf)) {
     $model = (Get-Content -Raw -LiteralPath $default).Trim()

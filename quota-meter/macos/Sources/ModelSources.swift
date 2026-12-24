@@ -141,9 +141,16 @@ enum CodexModels {
 }
 
 enum AutoOrchestration {
+    static var preferencesDirectory: URL {
+        if let override = ProcessInfo.processInfo.environment["ANTICX_PREFERENCES_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/AI Quota Meter", isDirectory: true)
+    }
+
     static var preference: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/AI Quota Meter/auto-orchestration")
+        preferencesDirectory.appendingPathComponent("auto-orchestration")
     }
 
     static func isEnabled(at url: URL? = nil) -> Bool {
@@ -162,6 +169,174 @@ enum AutoOrchestration {
         let file = url ?? preference
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data((enabled ? "on\n" : "off\n").utf8).write(to: file, options: .atomic)
+    }
+}
+
+struct TakeoverItem: Sendable, Identifiable, Equatable {
+    let id: String
+    let pid: Int?
+    let repoName: String
+    let branch: String
+    let fromAgent: String
+    let target: String
+    let model: String?
+    let mode: String
+    let state: String
+    let exitCode: Int?
+    let updatedAt: Date?
+
+    var isActive: Bool { state == "running" || state == "fallback" }
+    var isTerminal: Bool { state == "completed" || state == "failed" || state == "interrupted" }
+
+    var directionLabel: String {
+        "\(Self.agentName(fromAgent)) → \(Self.agentName(target))"
+    }
+
+    var stateBadge: String {
+        switch state {
+        case "running":
+            return mode == "resume" ? "增量续跑中…" : "运行中…"
+        case "fallback":
+            return "回退新会话…"
+        case "completed":
+            return "已完成"
+        case "failed":
+            return exitCode.map { "失败 (\($0))" } ?? "失败"
+        case "interrupted":
+            return "已中断"
+        default:
+            return state
+        }
+    }
+
+    private static func agentName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "agy", "antigravity": "Antigravity"
+        case "codex": "Codex"
+        default: raw
+        }
+    }
+}
+
+enum TakeoverMonitor {
+    static var feedURL: URL {
+        AutoOrchestration.preferencesDirectory.appendingPathComponent("active-takeovers.json")
+    }
+
+    private struct Feed: Codable {
+        var version: Int?
+        var updatedAt: String?
+        var items: [RawItem]?
+
+        enum CodingKeys: String, CodingKey {
+            case version
+            case updatedAt = "updated_at"
+            case items
+        }
+    }
+
+    private struct RawItem: Codable {
+        var id: String
+        var pid: Int?
+        var worktree: String?
+        var repoName: String?
+        var branch: String?
+        var fromAgent: String?
+        var target: String?
+        var model: String?
+        var mode: String?
+        var state: String?
+        var exitCode: Int?
+        var startedAt: String?
+        var updatedAt: String?
+        var completedAt: String?
+        var summary: String?
+
+        enum CodingKeys: String, CodingKey {
+            case id, pid, worktree, branch, target, model, mode, state, summary
+            case repoName = "repo_name"
+            case fromAgent = "from_agent"
+            case exitCode = "exit_code"
+            case startedAt = "started_at"
+            case updatedAt = "updated_at"
+            case completedAt = "completed_at"
+        }
+    }
+
+    static func isProcessAlive(_ pid: Int) -> Bool {
+        guard pid > 0 else { return false }
+        if Darwin.kill(pid_t(pid), 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    static func read(at url: URL? = nil, now: Date = .now, maxDisplay: Int = 3,
+                     pidChecker: (Int) -> Bool = isProcessAlive) -> [TakeoverItem] {
+        let targetURL = url ?? feedURL
+        guard let rawData = try? Data(contentsOf: targetURL),
+              let feed = try? JSONDecoder().decode(Feed.self, from: rawData),
+              let rawItems = feed.items else {
+            return []
+        }
+
+        let iso = ISO8601DateFormatter()
+        let fracISO = ISO8601DateFormatter()
+        fracISO.formatOptions.insert(.withFractionalSeconds)
+        func parseDate(_ text: String?) -> Date? {
+            guard let text else { return nil }
+            return iso.date(from: text) ?? fracISO.date(from: text)
+        }
+
+        let parsed: [TakeoverItem] = rawItems.compactMap { item in
+            guard !item.id.isEmpty else { return nil }
+            var effectiveState = (item.state ?? "running").lowercased()
+            if (effectiveState == "running" || effectiveState == "fallback"),
+               let pid = item.pid, !pidChecker(pid) {
+                effectiveState = "interrupted"
+            }
+            let updated = parseDate(item.completedAt ?? item.updatedAt ?? item.startedAt)
+            if (effectiveState == "completed" || effectiveState == "failed" || effectiveState == "interrupted"),
+               let updated, now.timeIntervalSince(updated) > 21_600 {
+                return nil
+            }
+            let repo = item.repoName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackRepo = item.worktree.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "worktree"
+            let target = item.target ?? "agy"
+            let fromAgent = item.fromAgent ?? (target == "agy" ? "codex" : "agy")
+            return TakeoverItem(
+                id: item.id,
+                pid: item.pid,
+                repoName: (repo?.isEmpty == false ? repo! : fallbackRepo),
+                branch: item.branch ?? "",
+                fromAgent: fromAgent,
+                target: target,
+                model: item.model,
+                mode: item.mode ?? "fresh",
+                state: effectiveState,
+                exitCode: item.exitCode,
+                updatedAt: updated
+            )
+        }
+
+        let sorted = parsed.sorted { lhs, rhs in
+            if lhs.isActive != rhs.isActive { return lhs.isActive && !rhs.isActive }
+            return (lhs.updatedAt ?? .distantPast) > (rhs.updatedAt ?? .distantPast)
+        }
+        return Array(sorted.prefix(maxDisplay))
+    }
+
+    static func clearFinished(at url: URL? = nil, pidChecker: (Int) -> Bool = isProcessAlive) {
+        let targetURL = url ?? feedURL
+        guard let rawData = try? Data(contentsOf: targetURL),
+              var feed = try? JSONDecoder().decode(Feed.self, from: rawData) else { return }
+        feed.items = (feed.items ?? []).filter { item in
+            let state = (item.state ?? "").lowercased()
+            guard state == "running" || state == "fallback" else { return false }
+            if let pid = item.pid { return pidChecker(pid) }
+            return false
+        }
+        if let encoded = try? JSONEncoder().encode(feed) {
+            try? encoded.write(to: targetURL, options: .atomic)
+        }
     }
 }
 

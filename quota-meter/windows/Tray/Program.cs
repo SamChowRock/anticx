@@ -31,9 +31,13 @@ internal sealed class Tray : ApplicationContext
     private readonly QuotaPanel panel = new();
     private readonly NotifyIcon icon = new();
     private readonly System.Windows.Forms.Timer updates = new() { Interval = 300_000 };
+    private readonly System.Windows.Forms.Timer takeoverUpdates = new() { Interval = 3_000 };
     private readonly Dictionary<Provider, PanelEntry> entries = Enum.GetValues<Provider>()
         .ToDictionary(provider => provider, _ => new PanelEntry(QuotaReport.Unavailable("正在读取…"), new([], new(null, null))));
     private readonly ToolStripMenuItem orchestrationMenuItem = new("自动编排");
+    private readonly HashSet<string> notifiedTakeoverIds = new(StringComparer.Ordinal);
+    private IReadOnlyList<TakeoverItem> takeovers = [];
+    private DateTime lastTakeoverWriteUtc;
     private Icon? renderedIcon;
     private DateTimeOffset? checkedAt;
     private DateTimeOffset? geminiRecordedAt;
@@ -45,6 +49,10 @@ internal sealed class Tray : ApplicationContext
     public Tray()
     {
         autoOrchestration = preferences.ReadAutoOrchestration();
+        takeovers = preferences.ReadTakeovers();
+        foreach (var finished in takeovers.Where(t => t.IsTerminal))
+            notifiedTakeoverIds.Add(finished.Id);
+        lastTakeoverWriteUtc = GetTakeoverWriteUtc();
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开 AI 额度", null, (_, _) => ShowPanel());
         orchestrationMenuItem.Click += (_, _) => SetAutoOrchestration(!autoOrchestration);
@@ -61,10 +69,13 @@ internal sealed class Tray : ApplicationContext
         panel.RefreshRequested += async () => await RefreshAsync();
         panel.ModelRequested += async (provider, model, effort) => await SelectAsync(provider, model, effort);
         panel.AutoOrchestrationChanged += SetAutoOrchestration;
+        panel.ClearTakeoversRequested += ClearFinishedTakeovers;
         panel.ImportRequested += ImportGemini;
         panel.ExitRequested += ExitThread;
         updates.Tick += async (_, _) => await RefreshAsync();
         updates.Start();
+        takeoverUpdates.Tick += (_, _) => PollTakeovers();
+        takeoverUpdates.Start();
         Render();
         icon.Visible = true;
         Application.Idle += LoadOnce;
@@ -90,6 +101,7 @@ internal sealed class Tray : ApplicationContext
         if (busy || exiting) return;
         busy = true;
         autoOrchestration = preferences.ReadAutoOrchestration();
+        PollTakeovers();
         Render();
         try
         {
@@ -182,24 +194,62 @@ internal sealed class Tray : ApplicationContext
         Render();
     }
 
+    private DateTime GetTakeoverWriteUtc() =>
+        File.Exists(preferences.ActiveTakeoversPath) ? File.GetLastWriteTimeUtc(preferences.ActiveTakeoversPath) : DateTime.MinValue;
+
+    private void PollTakeovers()
+    {
+        if (exiting) return;
+        var currentWrite = GetTakeoverWriteUtc();
+        var hasActive = takeovers.Any(t => t.IsActive);
+        if (!hasActive && currentWrite == lastTakeoverWriteUtc) return;
+        lastTakeoverWriteUtc = currentWrite;
+
+        var latest = preferences.ReadTakeovers();
+        var newlyFinished = latest.Where(t => t.IsTerminal && notifiedTakeoverIds.Add(t.Id)).ToArray();
+        var changed = !takeovers.SequenceEqual(latest);
+        takeovers = latest;
+        if (changed) Render();
+
+        foreach (var item in newlyFinished)
+        {
+            var title = item.State == "completed" ? "AI 额度：后台接力已完成" : "AI 额度：后台接力异常结束";
+            var branchNote = string.IsNullOrEmpty(item.Branch) ? "" : $" ({item.Branch})";
+            var body = $"{item.RepoName}{branchNote}：{item.DirectionLabel} {item.StateBadge}";
+            icon.ShowBalloonTip(5000, title, body, item.State == "completed" ? ToolTipIcon.Info : ToolTipIcon.Warning);
+        }
+    }
+
+    private void ClearFinishedTakeovers()
+    {
+        preferences.ClearFinishedTakeovers();
+        lastTakeoverWriteUtc = GetTakeoverWriteUtc();
+        takeovers = preferences.ReadTakeovers();
+        Render();
+    }
+
     private void Render()
     {
         orchestrationMenuItem.Checked = autoOrchestration;
-        panel.Render(entries, busy, checkedAt, autoOrchestration, orchestrationStatus);
+        panel.Render(entries, busy, checkedAt, autoOrchestration, orchestrationStatus, takeovers);
         var values = Enum.GetValues<Provider>().Select(provider => entries[provider].Quota.Lowest).ToArray();
         var nextIcon = MeterIcon.Create(values);
         icon.Icon = nextIcon;
         renderedIcon?.Dispose();
         renderedIcon = nextIcon;
+        var activeCount = takeovers.Count(t => t.IsActive);
+        var prefix = activeCount == 0 ? "" : (activeCount > 1 ? $"⇄{activeCount} · " : "⇄ · ");
         var labels = Enum.GetValues<Provider>().Select((provider, index) =>
             $"{provider} {(values[index] is { } percentage ? QuotaRow.FormatPercent(percentage) : "—")}");
-        icon.Text = string.Join(" · ", labels);
+        var tooltip = prefix + string.Join(" · ", labels);
+        icon.Text = tooltip.Length <= 127 ? tooltip : tooltip[..127];
     }
 
     protected override void ExitThreadCore()
     {
         exiting = true;
         updates.Dispose();
+        takeoverUpdates.Dispose();
         icon.Visible = false;
         icon.ContextMenuStrip?.Dispose();
         icon.Dispose();

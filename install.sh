@@ -43,6 +43,20 @@ done
 INSTALLED_ITEMS=()
 SKIPPED_ITEMS=()
 
+# Sync canonical scripts into both plugin directories before installation
+if [[ -f "${SCRIPT_DIR}/agentbridge-kit/current/takeover.py" ]]; then
+  for plugin_scripts in \
+    "${SCRIPT_DIR}/antigravity-plugin/anticx/skills/anticx/scripts" \
+    "${SCRIPT_DIR}/codex-plugin/plugins/anticx/skills/anticx/scripts"; do
+    mkdir -p "${plugin_scripts}"
+    cp "${SCRIPT_DIR}/agentbridge-kit/current/takeover.py" "${plugin_scripts}/takeover.py"
+    cp "${SCRIPT_DIR}/agentbridge-kit/current/check_quota_meter.py" "${plugin_scripts}/check_quota_meter.py"
+    if [[ -f "${SCRIPT_DIR}/quota-meter/windows/AgentBridge/Start-Antigravity.ps1" ]]; then
+      cp "${SCRIPT_DIR}/quota-meter/windows/AgentBridge/Start-Antigravity.ps1" "${plugin_scripts}/Start-Antigravity.ps1"
+    fi
+  done
+fi
+
 # 1. Install AI Quota Meter desktop app (macOS)
 if [[ "${SKIP_APP}" -eq 0 ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
@@ -59,6 +73,7 @@ if [[ "${SKIP_APP}" -eq 0 ]]; then
         APP_DEST="${HOME}/Applications/${APP_NAME}"
       fi
       echo "==> Installing ${APP_NAME} to ${APP_DEST}..."
+      killall QuotaMeter >/dev/null 2>&1 || true
       rm -rf "${APP_DEST}"
       cp -R "${BUILD_APP}" "${APP_DEST}"
       INSTALLED_ITEMS+=("AI 额度桌面端 -> ${APP_DEST}")
@@ -83,6 +98,10 @@ if [[ "${SKIP_ANTIGRAVITY}" -eq 0 ]]; then
   echo "==> Installing Antigravity plugin..."
   zsh "${SCRIPT_DIR}/antigravity-plugin/install.sh"
   INSTALLED_ITEMS+=("Antigravity Plugin (anticx) -> ${HOME}/.gemini/config/plugins/anticx")
+  if [[ -d "${HOME}/.agents/skills/agentbridge-coordinator" ]]; then
+    cp "${SCRIPT_DIR}/agentbridge-kit/current/SKILL.md" "${HOME}/.agents/skills/agentbridge-coordinator/SKILL.md"
+    INSTALLED_ITEMS+=("Global Skill Sync -> ${HOME}/.agents/skills/agentbridge-coordinator/SKILL.md")
+  fi
 else
   SKIPPED_ITEMS+=("Antigravity Plugin (--skip-antigravity)")
 fi
