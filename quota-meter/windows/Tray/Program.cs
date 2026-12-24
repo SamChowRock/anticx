@@ -261,7 +261,7 @@ internal sealed class Tray : ApplicationContext
 
 internal static partial class MeterIcon
 {
-    internal static readonly Color[] Accents = [Color.FromArgb(67, 199, 167), Color.FromArgb(116, 163, 255), Color.FromArgb(245, 173, 110)];
+    internal static readonly Color[] Accents = [Color.FromArgb(67, 199, 167), Color.FromArgb(245, 173, 110), Color.FromArgb(116, 163, 255)];
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -7,6 +7,8 @@ static void Check(bool condition, string name)
 }
 
 var now = DateTimeOffset.FromUnixTimeSeconds(1000);
+Check(Enum.GetValues<Provider>().SequenceEqual([Provider.Codex, Provider.Antigravity, Provider.Gemini]),
+    "Provider order in the panel and tray");
 using var codex = JsonDocument.Parse("""
     {"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":78,"windowDurationMins":300,"resetsAt":2000},
     "secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":2500}}}}

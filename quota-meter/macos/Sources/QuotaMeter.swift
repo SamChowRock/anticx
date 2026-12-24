@@ -33,9 +33,15 @@ struct QuotaMeter {
         }
         if CommandLine.arguments.dropFirst() == ["--models"] {
             let agy = AgyModels.read()
-            for (provider, catalog) in [("Codex", CodexModels.read()), ("Gemini", agy[.gemini] ?? ModelCatalog()),
-                                        ("Antigravity", agy[.antigravity] ?? ModelCatalog())] {
-                print(provider)
+            let codex = CodexModels.read()
+            for provider in Provider.allCases {
+                let catalog: ModelCatalog
+                switch provider {
+                case .codex: catalog = codex
+                case .antigravity: catalog = agy[.antigravity] ?? ModelCatalog()
+                case .gemini: catalog = agy[.gemini] ?? ModelCatalog()
+                }
+                print(provider.rawValue)
                 if let selected = catalog.selected {
                     print("  默认 \(selected) \(catalog.effort ?? "")")
                 }
@@ -163,7 +169,7 @@ final class QuotaStore: ObservableObject {
     }
 
     func refresh() {
-        guard !refreshing, !savingCodexModel else { return }
+        guard !refreshing, !savingCodexModel, !openingGemini else { return }
         refreshing = true
         autoOrchestration = AutoOrchestration.isEnabled()
         pollTakeovers()
@@ -175,15 +181,7 @@ final class QuotaStore: ObservableObject {
                     group.addTask { (provider, provider.read()) }
                 }
                 for await (provider, reading) in group {
-                    if provider == .gemini, reading.groups.isEmpty,
-                       let previous = readings[.gemini], !previous.groups.isEmpty {
-                        var kept = previous
-                        kept.message = "显示上次读数；如需更新请打开 Gemini 用量限额窗口。"
-                        kept.action = reading.action ?? .openGemini
-                        readings[.gemini] = kept
-                    } else {
-                        readings[provider] = reading
-                    }
+                    readings[provider] = reading
                     onUpdate?()
                 }
             }
@@ -269,12 +267,20 @@ final class QuotaStore: ObservableObject {
     }
 
     func openGeminiUsageLimits() {
-        guard !openingGemini else { return }
+        guard !openingGemini, !refreshing else { return }
         openingGemini = true
         Task {
-            _ = await Task.detached { GeminiQuota.openUsageLimits() }.value
+            let reading = await Task.detached {
+                let opened = await GeminiQuota.openUsageLimits()
+                var reading = GeminiQuota.read()
+                guard !opened, reading.action == .openGemini else { return reading }
+                let hint = "请在 Gemini 中选择「设置 → 用量限制」，然后刷新。"
+                reading.message = [reading.message, hint].compactMap { $0 }.joined(separator: " ")
+                return reading
+            }.value
+            readings[.gemini] = reading
             openingGemini = false
-            refresh()
+            onUpdate?()
         }
     }
 
@@ -683,7 +689,7 @@ private struct QuotaPopover: View {
                 Button(store.openingGemini ? "正在打开 Gemini 用量限额…" : "打开 Gemini 用量限额") {
                     store.openGeminiUsageLimits()
                 }
-                .disabled(store.openingGemini)
+                .disabled(store.openingGemini || store.refreshing)
             } else if let url = URL(string: "https://gemini.google.com/usage") {
                 Link("查看 Gemini 网页额度", destination: url)
             }

@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace AiQuota;
 
-public enum Provider { Codex, Gemini, Antigravity }
+public enum Provider { Codex, Antigravity, Gemini }
 
 public sealed record QuotaRow(string Window, double? Remaining, double? Count = null,
     DateTimeOffset? Reset = null, string? ResetLabel = null, string? Group = null)

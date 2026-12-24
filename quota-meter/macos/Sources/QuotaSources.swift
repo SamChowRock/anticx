@@ -1,6 +1,6 @@
 import Foundation
 
-enum QuotaWindowKind: Int, Sendable, Comparable {
+enum QuotaWindowKind: Int, Codable, Sendable, Comparable {
     case fiveHour = 0
     case weekly = 1
     case other = 2
@@ -112,9 +112,9 @@ struct MenuBarEntry: Sendable, Identifiable {
     static func entries(from readings: [Provider: Reading]) -> [MenuBarEntry] {
         [
             MenuBarEntry(code: "Cx", title: "Codex", summary: readings[.codex]?.menuBarSummary ?? "—"),
-            MenuBarEntry(code: "G", title: "Gemini", summary: readings[.gemini]?.menuBarSummary ?? "—"),
             MenuBarEntry(code: "A", title: "Antigravity", summary: readings[.antigravity]?.antigravityGeminiSummary ?? "—"),
             MenuBarEntry(code: "cc", title: "Antigravity Claude", summary: readings[.antigravity]?.antigravityCCSummary ?? "—"),
+            MenuBarEntry(code: "G", title: "Gemini", summary: readings[.gemini]?.menuBarSummary ?? "—"),
         ]
     }
 }
@@ -125,8 +125,8 @@ enum QuotaAction: Sendable {
 
 enum Provider: String, CaseIterable, Sendable {
     case codex = "Codex"
-    case gemini = "Gemini"
     case antigravity = "Antigravity"
+    case gemini = "Gemini"
 
     var shortName: String {
         switch self {

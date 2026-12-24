@@ -1,14 +1,14 @@
 # AI 额度 macOS 版
 
-macOS 菜单栏工具。菜单栏按 `Cx`、`G`、`A`、`cc` 显示四组独立额度，分别对应 Codex、Gemini、Antigravity（Gemini 模型组）和 Antigravity 中的 Claude/第三方模型组（`cc`）。同时存在 5 小时与每周限额时按 `5h 48% w 84%` 显示；若账号没有 5 小时限额、仅有每周限额，则直接显示周额度百分比（如 `98%`）。点开面板可切换「自动编排」总开关、查看后台接力实时进度、查看各窗口余额与重置时间，并统一选择默认模型与推理档位。额度每 5 分钟自动检查一次，也可以点刷新或按 ⌘R。
+macOS 菜单栏工具。菜单栏按 `Cx`、`A`、`cc`、`G` 显示四组独立额度，分别对应 Codex、Antigravity 的 Gemini 模型组、Antigravity 的 Claude/第三方模型组和 Gemini。同时存在 5 小时与每周限额时按 `5h 48% w 84%` 显示。如果只有每周限额，则直接显示周额度百分比（如 `98%`）。点开面板可切换「自动编排」总开关、查看后台接力实时进度、查看各窗口余额与重置时间，并统一选择默认模型与推理档位。额度每 5 分钟自动检查一次，也可以点刷新或按 ⌘R。
 
 ## 打开与数据源
 
 双击 [AI 额度.app](../build/AI%20%E9%A2%9D%E5%BA%A6.app)（或在仓库根目录运行 `zsh install.sh` 安装到 `/Applications`）。应用启动后常驻菜单栏：
 
 - **Codex**：使用本机已登录的 Codex CLI。主额度桶有 5 小时和每周两个窗口时会同时显示。
-- **Gemini**：点「打开辅助功能设置」，在「系统设置 → 隐私与安全性 → 辅助功能」中允许「AI 额度」。然后在 Gemini 中打开「设置 → Usage limits（用量限制）」并保留该页面；页面提供 Reload 按钮时会自动刷新读数。
 - **Antigravity**：在终端运行 `agy login` 后点刷新，工具从 `agy usage --json` 读取该 CLI 账号的模型组额度（需 Antigravity CLI `1.5.22+`）。
+- **Gemini**：点「打开辅助功能设置」，在「系统设置 → 隐私与安全性 → 辅助功能」中允许「AI 额度」，然后点「打开 Gemini 用量限额」。页面提供 Reload 按钮时会自动刷新读数。关闭该页面或重启工具后，工具会标注并显示仍有效的上次读数。读数到达页面给出的重置时间后失效，保存时长最多为各自窗口的 5 小时或 7 天。
 
 「—」表示当前没有可显示的百分比。Antigravity 只提供剩余次数的窗口会在详情里显示次数。
 
@@ -36,14 +36,22 @@ zsh build.sh
 open '../build/AI 额度.app'
 ```
 
-可用同一应用的只读诊断命令查看额度、自动编排开关、活跃后台接力与模型列表：
+可用应用的命令行诊断查看额度、自动编排开关、活跃后台接力与模型列表：
 
 ```sh
 '../build/AI 额度.app/Contents/MacOS/QuotaMeter' --check
 '../build/AI 额度.app/Contents/MacOS/QuotaMeter' --models
 ```
 
-Gemini 使用 macOS 辅助功能权限。重新构建后如果系统再次要求授权，在辅助功能设置中重新添加应用即可。
+本机构建会在 `~/Library/Application Support/AI Quota Meter/signing` 中保存并复用此应用专用的签名身份，以便连续重建时保留同一签名要求。构建时使用临时钥匙串签名。可以用 `QUOTA_METER_SIGN_IDENTITY` 指定钥匙串中的已有签名身份。无法使用本地签名身份时，构建会提示并回退到临时签名。首次从临时签名切换到本地证书后，请在辅助功能设置中移除旧条目，重新添加并允许已安装的「AI 额度」。
+
+运行 Gemini 解析、缓存与排序自检：
+
+```sh
+swiftc -parse-as-library Sources/{Command,GeminiQuota,GeminiQuotaCache,ModelSources,QuotaSources}.swift \
+    Checks/GeminiQuotaChecks.swift -o /tmp/anticx-gemini-checks
+/tmp/anticx-gemini-checks
+```
 
 ## 数据来源
 

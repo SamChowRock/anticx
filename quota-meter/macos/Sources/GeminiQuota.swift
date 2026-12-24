@@ -10,156 +10,93 @@ enum GeminiQuota {
     private static let reloadNames = ["reload", "refresh", "刷新", "重新载入", "重新加载", "重新載入"]
     private static let settingsPrefixes = ["settings", "设置", "設定"]
 
-    private static let cacheLock = NSLock()
-    private static var cachedPanel: (pid: pid_t, element: AXUIElement)?
-
-    private static func getCachedPanel(for pid: pid_t) -> AXUIElement? {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard let cached = cachedPanel, cached.pid == pid else { return nil }
-        return cached.element
-    }
-
-    private static func setCachedPanel(_ element: AXUIElement?, for pid: pid_t) {
-        cacheLock.lock()
-        defer { cacheLock.unlock() }
-        cachedPanel = element.map { (pid, $0) }
-    }
-
     static func read() -> Reading {
+        GeminiQuotaCache.local.merge(readPage())
+    }
+
+    private static func readPage() -> Reading {
         guard AXIsProcessTrusted() else {
             return Reading(message: "允许辅助功能访问后，即可读取 Gemini 用量限额页面。", action: .allowAccessibility)
         }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { !$0.isTerminated }
-        guard !apps.isEmpty else {
-            setCachedPanel(nil, for: 0)
-            return Reading(message: "点击下方按钮打开 Gemini 用量限额页面，并保留该窗口。", action: .openGemini)
-        }
-
-        var foundPanel: AXUIElement?
         var lastError: AXError = .success
 
         for app in apps {
-            let pid = app.processIdentifier
-            if let cached = getCachedPanel(for: pid) {
-                AXUIElementSetMessagingTimeout(cached, 2.0)
-                if isUsagePanel(cached) {
-                    foundPanel = cached
-                    break
+            let application = accessibilityApplication(for: app)
+            let (windows, result) = candidateWindowsWithRetry(of: application)
+            if let page = findUsagePage(in: windows) {
+                let initial = parse(page.contents.text)
+                guard let reload = page.contents.reload, page.contents.reloadEnabled,
+                      AXUIElementPerformAction(reload, kAXPressAction as CFString) == .success else {
+                    return initial
                 }
-                setCachedPanel(nil, for: pid)
-            }
-
-            let application = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(application, 2.0)
-            let (windows, windowResult) = candidateWindowsWithRetry(of: application)
-            if let panel = windows.first(where: isUsagePanel) {
-                setCachedPanel(panel, for: pid)
-                foundPanel = panel
-                break
-            }
-            if windowResult != .success {
-                lastError = windowResult
-            }
-        }
-
-        guard let panel = foundPanel else {
-            if lastError == .apiDisabled {
-                return Reading(message: "辅助功能授权已失效（重新构建后需在设置中移除并重新添加「AI 额度」）。",
-                               action: .allowAccessibility)
-            }
-            if lastError == .cannotComplete {
-                return Reading(message: "Gemini 窗口暂时无响应，请稍后刷新。", action: .openGemini)
-            }
-            return Reading(message: "点击下方按钮打开 Gemini 用量限额页面，并保留该窗口。", action: .openGemini)
-        }
-
-        let initial = panelContents(panel)
-        var lastVisible = parse(initial.text)
-        if let reload = initial.reload, AXUIElementPerformAction(reload, kAXPressAction as CFString) == .success {
-            for _ in 0..<8 {
-                Thread.sleep(forTimeInterval: 0.45)
-                let current = panelContents(panel)
-                let reading = parse(current.text)
-                if !reading.groups.isEmpty {
-                    if current.reloadEnabled { return reading }
-                    lastVisible = reading
+                for _ in 0..<8 {
+                    Thread.sleep(forTimeInterval: 0.45)
+                    let current = panelContents(page.window)
+                    let reading = parse(current.text)
+                    if !reading.groups.isEmpty && current.reloadEnabled { return reading }
                 }
+                if !initial.groups.isEmpty {
+                    var reading = initial
+                    reading.message = "刷新后未读到新数据，显示 Gemini 页面上的读数。"
+                    return reading
+                }
+                return Reading(message: "Gemini 页面仍在加载，请稍后刷新。", action: .openGemini)
             }
-            if !lastVisible.groups.isEmpty {
-                lastVisible.message = "显示 Gemini 页面最近一次读数。"
-                return lastVisible
-            }
-        } else {
-            return lastVisible
+            if result != .success { lastError = result }
         }
-        return Reading(message: "Gemini 页面仍在加载，请稍后刷新。")
+
+        switch lastError {
+        case .apiDisabled:
+            return Reading(message: "辅助功能授权不可用，请在设置中重新允许「AI 额度」。", action: .allowAccessibility)
+        case .cannotComplete:
+            return Reading(message: "Gemini 窗口暂时无响应，请稍后刷新。", action: .openGemini)
+        default:
+            return Reading(message: "请打开 Gemini 用量限额页面以读取额度。", action: .openGemini)
+        }
     }
 
-    @discardableResult
-    static func openUsageLimits() -> Bool {
+    static func openUsageLimits() async -> Bool {
         guard AXIsProcessTrusted() else { return false }
-        var running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .first(where: { !$0.isTerminated })
-        if running == nil, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            let semaphore = DispatchSemaphore(value: 0)
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, _ in
-                running = app
-                semaphore.signal()
-            }
-            _ = semaphore.wait(timeout: .now() + 5)
-            for _ in 0..<15 where running == nil {
-                Thread.sleep(forTimeInterval: 0.2)
-                running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                    .first(where: { !$0.isTerminated })
-            }
-        }
-        guard let app = running else { return false }
-        let pid = app.processIdentifier
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 2.0)
+        let workspace = NSWorkspace.shared
+        guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        // Reopen an already running app, which may have no windows or menu yet.
+        guard let app = try? await workspace.openApplication(at: url, configuration: config) else { return false }
+        let application = accessibilityApplication(for: app)
 
-        let (initialWindows, _) = candidateWindowsWithRetry(of: application)
-        if let existing = initialWindows.first(where: isUsagePanel) {
-            setCachedPanel(existing, for: pid)
+        let (windows, _) = candidateWindows(of: application)
+        if let page = findUsagePage(in: windows) {
+            _ = AXUIElementPerformAction(page.window, kAXRaiseAction as CFString)
             return true
         }
 
-        if findSettingsWindow(in: application) == nil {
-            openSettingsMenu(in: application)
-        }
-
-        var settingsWindow: AXUIElement?
+        var openedSettings = false
         for _ in 0..<12 {
             if let window = findSettingsWindow(in: application) {
-                settingsWindow = window
-                break
+                if isUsagePanel(window) { return true }
+                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                if selectUsageLimitsRow(in: window) {
+                    for _ in 0..<12 {
+                        try? await Task.sleep(for: .milliseconds(200))
+                        let (updated, _) = candidateWindows(of: application)
+                        if findUsagePage(in: updated) != nil { return true }
+                    }
+                    return false
+                }
             }
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        guard let settingsWindow else { return false }
-        if isUsagePanel(settingsWindow) {
-            setCachedPanel(settingsWindow, for: pid)
-            return true
-        }
-        guard selectUsageLimitsRow(in: settingsWindow) else { return false }
-
-        for _ in 0..<12 {
-            if isUsagePanel(settingsWindow) {
-                setCachedPanel(settingsWindow, for: pid)
-                Thread.sleep(forTimeInterval: 0.6)
-                return true
-            }
-            Thread.sleep(forTimeInterval: 0.2)
-        }
-        if isUsagePanel(settingsWindow) {
-            setCachedPanel(settingsWindow, for: pid)
-            return true
+            if !openedSettings { openedSettings = openSettingsMenu(in: application, appName: app.localizedName) }
+            try? await Task.sleep(for: .milliseconds(200))
         }
         return false
+    }
+
+    private static func accessibilityApplication(for app: NSRunningApplication) -> AXUIElement {
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(application, 0.75)
+        return application
     }
 
     private static func candidateWindowsWithRetry(of application: AXUIElement) -> ([AXUIElement], AXError) {
@@ -186,134 +123,206 @@ enum GeminiQuota {
                 else { return nil }
                 return unsafeBitCast(value, to: AXUIElement.self)
             }
-        return (windows + extra, windowResult)
+        var unique: [AXUIElement] = []
+        for window in extra + windows where !unique.contains(where: { CFEqual($0, window) }) {
+            unique.append(window)
+        }
+        return (unique, windowResult)
+    }
+
+    private static func normalizedLabel(_ text: String) -> String {
+        text.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private static func isUsagePanel(_ window: AXUIElement) -> Bool {
-        let title = attribute(window, kAXTitleAttribute) as? String ?? ""
-        let plainTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return panelNames.contains { plainTitle == $0 || plainTitle.hasSuffix(" — \($0)") }
+        let title = normalizedLabel(attribute(window, kAXTitleAttribute) as? String ?? "")
+        return panelNames.contains { title == $0 || title.hasSuffix(" — \($0)") }
     }
 
-    private static func openSettingsMenu(in application: AXUIElement) {
-        guard let mb = attribute(application, kAXMenuBarAttribute),
-              CFGetTypeID(mb) == AXUIElementGetTypeID() else { return }
-        let menuBar = unsafeBitCast(mb, to: AXUIElement.self)
-        let items = attribute(menuBar, kAXChildrenAttribute) as? [AXUIElement] ?? []
-        guard items.count > 1 else { return }
-        // Index 0 is the Apple menu; index 1 is the Gemini app menu.
-        var pending = [items[1]]
-        var visited = 0
-        while let node = pending.popLast(), visited < 120 {
-            visited += 1
-            let role = attribute(node, kAXRoleAttribute) as? String ?? ""
-            let title = (attribute(node, kAXTitleAttribute) as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if role == kAXMenuItemRole && settingsPrefixes.contains(where: { title.hasPrefix($0) }) {
-                _ = AXUIElementPerformAction(node, kAXPressAction as CFString)
-                return
-            }
-            if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
-                pending.append(contentsOf: children.reversed())
+    private struct PanelContents {
+        let text: String
+        let reload: AXUIElement?
+        let reloadEnabled: Bool
+    }
+
+    private static func findUsagePage(in windows: [AXUIElement]) -> (window: AXUIElement, contents: PanelContents)? {
+        if let window = windows.first(where: isUsagePanel) {
+            return (window, panelContents(window))
+        }
+        for window in windows.prefix(5) where isSettingsWindow(window) {
+            let contents = panelContents(window)
+            if !parse(contents.text).groups.isEmpty { return (window, contents) }
+        }
+        return nil
+    }
+
+    private static func openSettingsMenu(in application: AXUIElement, appName: String?) -> Bool {
+        guard let menu = elementAttribute(application, kAXMenuBarAttribute) else { return false }
+        let items = attribute(menu, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        let appMenu = items.first {
+            let title = normalizedLabel(attribute($0, kAXTitleAttribute) as? String ?? "")
+            return title == "gemini" || title == appName.map(normalizedLabel)
+        } ?? items.dropFirst().first
+        guard let appMenu else { return false }
+
+        let keys = [kAXRoleAttribute, kAXTitleAttribute, kAXChildrenAttribute]
+        func pressSettings() -> Bool {
+            visit(appMenu, keys: keys, limit: 120, timeout: 1.5) { node, values in
+                guard values[0] as? String == kAXMenuItemRole,
+                      let title = values[1] as? String,
+                      settingsPrefixes.contains(where: { normalizedLabel(title).hasPrefix($0) })
+                else { return false }
+                return AXUIElementPerformAction(node, kAXPressAction as CFString) == .success
             }
         }
+        if pressSettings() { return true }
+        guard AXUIElementPerformAction(appMenu, kAXPressAction as CFString) == .success else { return false }
+        if pressSettings() { return true }
+        _ = AXUIElementPerformAction(appMenu, kAXCancelAction as CFString)
+        return false
     }
 
     private static func findSettingsWindow(in application: AXUIElement) -> AXUIElement? {
         let (windows, _) = candidateWindows(of: application)
         if let usage = windows.first(where: isUsagePanel) { return usage }
-        return windows.first { findUsageLimitsNode(in: $0) != nil }
+        return windows.first(where: isSettingsWindow)
+    }
+
+    private static func isSettingsWindow(_ window: AXUIElement) -> Bool {
+        let title = normalizedLabel(attribute(window, kAXTitleAttribute) as? String ?? "")
+        if settingsPrefixes.contains(title) { return true }
+        return visit(window, keys: [kAXIdentifierAttribute, kAXChildrenAttribute], limit: 100, timeout: 0.4) {
+            _, values in values[0] as? String == "settings_search_field"
+        }
     }
 
     private static func findUsageLimitsNode(in window: AXUIElement) -> AXUIElement? {
         let keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXChildrenAttribute]
-        let deadline = ProcessInfo.processInfo.systemUptime + 1.5
-        var pending = [window]
-        var visited = 0
-        while let node = pending.popLast(), visited < 400,
-              ProcessInfo.processInfo.systemUptime < deadline {
-            visited += 1
-            var attributes: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(node, keys as CFArray, [], &attributes) == .success,
-                  let values = attributes as? [Any], values.count == keys.count else { continue }
-            let labels = [values[0] as? String, values[1] as? String, values[2] as? String]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-            if labels.contains(where: { panelNames.contains($0) }) {
-                return node
-            }
-            pending.append(contentsOf: (values[3] as? [AXUIElement] ?? []).reversed())
+        var found: AXUIElement?
+        _ = visit(window, keys: keys, limit: 800, timeout: 1.5) { node, values in
+            let labels = values.dropLast().compactMap { ($0 as? String).map(normalizedLabel) }
+            guard labels.contains(where: panelNames.contains) else { return false }
+            found = node
+            return true
         }
-        return nil
+        return found
     }
 
     private static func selectUsageLimitsRow(in window: AXUIElement) -> Bool {
         guard let node = findUsageLimitsNode(in: window) else { return false }
         var current: AXUIElement? = node
+        var usageRow: AXUIElement?
         for _ in 0..<8 {
             guard let element = current else { break }
             let role = attribute(element, kAXRoleAttribute) as? String ?? ""
-            var settable: DarwinBoolean = false
-            if role == kAXRowRole,
-               AXUIElementIsAttributeSettable(element, kAXSelectedAttribute as CFString, &settable) == .success,
-               settable.boolValue {
-                return AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success
+            if role == kAXRowRole { usageRow = element }
+            if let usageRow, [kAXOutlineRole, kAXTableRole, kAXListRole].contains(role),
+               AXUIElementSetAttributeValue(element, kAXSelectedRowsAttribute as CFString, [usageRow] as CFArray) == .success {
+                return true
             }
-            if let parent = attribute(element, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() {
-                current = unsafeBitCast(parent, to: AXUIElement.self)
-            } else {
-                break
-            }
+            if CFEqual(element, window) { break }
+            current = elementAttribute(element, kAXParentAttribute)
+        }
+        if let usageRow,
+           AXUIElementSetAttributeValue(usageRow, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+            return true
         }
         return AXUIElementPerformAction(node, kAXPressAction as CFString) == .success
     }
 
-    static func parse(_ text: String) -> Reading {
+    static func parse(_ text: String, now: Date = .now) -> Reading {
         let text = text.precomposedStringWithCompatibilityMapping
         let sections: [(String, QuotaWindowKind, String)] = [
-            ("5 小时", .fiveHour, #"(?i)\bcurrent usage\b|当前用量|当前使用量|目前用量|目前使用量|5\s*小时(?:用量|额度|限额|限制)"#),
-            ("每周", .weekly, #"(?i)\bweekly limit\b|每[周週](?:用量)?(?:限[制额額]|上限|[额額]度)|[周週](?:限[额額]|[额額]度)"#),
+            ("5 小时", .fiveHour, #"(?i)\bcurrent usage\b|\b5[ -]hour (?:usage|limit)\b|当前用量|当前使用量|目前用量|目前使用量|5\s*小[時时](?:用量|额度|額度|限额|限額|限制)"#),
+            ("每周", .weekly, #"(?i)\bweekly (?:limit|usage)\b|每[周週](?:用量)?(?:限[制额額]|上限|[额額]度)|[周週](?:限[额額]|[额額]度)"#),
         ]
-        let headings = sections.compactMap { title, kind, pattern -> (String, QuotaWindowKind, Range<String.Index>)? in
-            text.range(of: pattern, options: .regularExpression).map { (title, kind, $0) }
+        let headings = sections.flatMap { title, kind, pattern -> [(String, QuotaWindowKind, Range<String.Index>)] in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+            return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { heading in
+                Range(heading.range, in: text).map { (title, kind, $0) }
+            }
         }.sorted { $0.2.lowerBound < $1.2.lowerBound }
 
-        let parsedWindows = headings.enumerated().compactMap { index, heading -> QuotaWindow? in
+        var windows: [QuotaWindowKind: QuotaWindow] = [:]
+        for (index, heading) in headings.enumerated() {
             let end = index + 1 < headings.count ? headings[index + 1].2.lowerBound : text.endIndex
             let reported = String(text[heading.2.upperBound..<end])
             let endOfQuota = reported.range(
                 of: #"(?i)\buse (?:google )?ai credits\b|\badvanced settings\b|使用\s*AI\s*(?:点数|點數|积分|積分)|高级设置|進階設定"#,
                 options: .regularExpression
             )?.lowerBound ?? reported.endIndex
-            let window = String(reported[..<endOfQuota])
+            let body = String(reported[..<endOfQuota])
             let usedPatterns = [
-                #"(?i)(\d{1,3}(?:[.,]\d+)?)\s*%\s*used\b"#,
+                #"(?i)(?<![\d.,])(\d{1,3}(?:[.,]\d+)?)\s*%\s*used\b"#,
                 #"(?:已使用|已用|使用了)\s*(\d{1,3}(?:[.,]\d+)?)\s*%"#,
-                #"(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:已使用|已用)"#,
+                #"(?<![\d.,])(\d{1,3}(?:[.,]\d+)?)\s*%\s*(?:已使用|已用)"#,
             ]
-            let used = usedPatterns.lazy.compactMap { match($0, in: window) }.first
+            let used = usedPatterns.lazy.compactMap { match($0, in: body) }.first
             guard let value = used.flatMap({ Double($0.replacingOccurrences(of: ",", with: ".")) }),
                   (0...100).contains(value)
-            else { return nil }
-            let reset = match(#"(?i)(\bResets?[^\r\n]+|[^\r\n]*(?:重置|重設|刷新)[^\r\n]*)"#, in: window)?
+            else { continue }
+            let reset = match(#"(?i)(\bResets?[ \t]+[^\r\n]+|[^\r\n]*(?:重置|重設|刷新)[^\r\n]*)"#, in: body)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return QuotaWindow(title: heading.0, kind: heading.1, remaining: 100 - value, resetText: reset)
+            windows[heading.1] = QuotaWindow(title: heading.0, kind: heading.1, remaining: 100 - value,
+                                            reset: reset.flatMap { resetDate($0, now: now) }, resetText: reset)
         }
-        let windows = parsedWindows.enumerated().sorted { lhs, rhs in
-            lhs.element.kind != rhs.element.kind ? lhs.element.kind < rhs.element.kind : lhs.offset < rhs.offset
-        }.map(\.element)
         guard !windows.isEmpty else {
             return Reading(message: "Gemini 用量限额页面暂未显示可读的百分比。", action: .openGemini)
         }
-        return Reading(groups: [QuotaGroup(name: "", windows: windows)])
+        let ordered = windows.values.sorted { $0.kind < $1.kind }
+        return Reading(groups: [QuotaGroup(name: "", windows: ordered)])
+    }
+
+    private static func resetDate(_ text: String, now: Date) -> Date? {
+        guard let clock = captures(#"(?i)(?:(上午|下午)\s*)?(?<!\d)(\d{1,2}):(\d{2})(?:[ \t]*(AM|PM))?"#, in: text),
+              let hourText = clock[1], var hour = Int(hourText),
+              let minuteText = clock[2], let minute = Int(minuteText), minute < 60 else { return nil }
+        if let meridiem = clock[0] ?? clock[3] {
+            guard (1...12).contains(hour) else { return nil }
+            hour = hour % 12 + (["pm", "下午"].contains(meridiem.lowercased()) ? 12 : 0)
+        }
+        guard hour < 24 else { return nil }
+
+        let calendar = Calendar(identifier: .gregorian)
+        var day = calendar.dateComponents([.year, .month, .day], from: now)
+        day.hour = hour
+        day.minute = minute
+        let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+        let english = captures(#"(?i)\b([a-z]{3})[a-z]*\s+(\d{1,2})\s+at\b"#, in: text)
+        let chinese = captures(#"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号號]"#, in: text)
+        if let date = english ?? chinese, let monthText = date[0],
+           let month = Int(monthText) ?? months.firstIndex(of: monthText.lowercased()).map({ $0 + 1 }),
+           let dayText = date[1], let dayOfMonth = Int(dayText),
+           let currentYear = day.year, let currentMonth = day.month {
+            day.month = month
+            day.day = dayOfMonth
+            // Usage resets can cross New Year and the labels omit the year.
+            if currentMonth == 12 && month == 1 { day.year = currentYear + 1 }
+            if currentMonth == 1 && month == 12 { day.year = currentYear - 1 }
+            return day.isValidDate(in: calendar) ? calendar.date(from: day) : nil
+        }
+
+        guard let today = calendar.date(from: day) else { return nil }
+        if text.range(of: #"(?i)\btomorrow\b|明天|明日"#, options: .regularExpression) != nil {
+            return calendar.date(byAdding: .day, value: 1, to: today)
+        }
+        if today >= now || text.range(of: #"(?i)\btoday\b|今天|今日"#, options: .regularExpression) != nil {
+            return today
+        }
+        return calendar.date(byAdding: .day, value: 1, to: today)
     }
 
     private static func match(_ pattern: String, in text: String) -> String? {
+        captures(pattern, in: text)?.first ?? nil
+    }
+
+    private static func captures(_ pattern: String, in text: String) -> [String?]? {
         guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text)
-        else { return nil }
-        return String(text[range])
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+        return (1..<match.numberOfRanges).map { index in
+            Range(match.range(at: index), in: text).map { String(text[$0]) }
+        }
     }
 
     private static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -322,37 +331,62 @@ enum GeminiQuota {
         return value
     }
 
-    private static func panelContents(_ window: AXUIElement)
-        -> (text: String, reload: AXUIElement?, reloadEnabled: Bool) {
-        let keys = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                    kAXValueAttribute, kAXChildrenAttribute]
-        let deadline = ProcessInfo.processInfo.systemUptime + 3
-        var pending = [window]
+    private static func elementAttribute(_ element: AXUIElement, _ key: String) -> AXUIElement? {
+        guard let value = attribute(element, key), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXUIElement.self)
+    }
+
+    private static func visit(_ root: AXUIElement, keys: [String], limit: Int, timeout: TimeInterval,
+                              until found: (AXUIElement, [Any]) -> Bool) -> Bool {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        let attributes = keys as CFArray
+        var pending = [root]
+        var visited = Set<AXUIElement>()
+        while let node = pending.popLast(), visited.count < limit,
+              ProcessInfo.processInfo.systemUptime < deadline {
+            guard visited.insert(node).inserted else { continue }
+            var result: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node, attributes, [], &result) == .success,
+                  let values = result as? [Any], values.count == keys.count else { continue }
+            if found(node, values) { return true }
+            let children = values.last as? [AXUIElement] ?? []
+            if children.isEmpty, keys.first == kAXRoleAttribute, let role = values[0] as? String,
+               [kAXGroupRole, kAXScrollAreaRole, "AXWebArea"].contains(role) {
+                let visible = attribute(node, kAXVisibleChildrenAttribute) as? [AXUIElement] ?? []
+                pending.append(contentsOf: visible.reversed())
+                continue
+            }
+            pending.append(contentsOf: children.reversed())
+        }
+        return false
+    }
+
+    private static func panelContents(_ window: AXUIElement) -> PanelContents {
+        let keys = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute,
+                    kAXValueDescriptionAttribute, kAXChildrenAttribute]
         var texts: [String] = []
         var reload: AXUIElement?
-        var visited = 0
-        while let node = pending.popLast(), visited < 400,
-              ProcessInfo.processInfo.systemUptime < deadline {
-            visited += 1
-            var attributes: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(node, keys as CFArray, [], &attributes) == .success,
-                  let values = attributes as? [Any], values.count == keys.count
-            else { continue }
+        _ = visit(window, keys: keys, limit: 1_200, timeout: 2.5) { node, values in
             let role = values[0] as? String ?? ""
-            let title = values[1] as? String
-            let description = values[2] as? String
-            let value = values[3] as? String
-            if role == kAXStaticTextRole, let text = [value, title, description].compactMap({ $0 })
-                .first(where: { !$0.isEmpty }) {
-                texts.append(text)
+            let labels = values[1...4].compactMap { $0 as? String }.filter { !$0.isEmpty }
+            switch role {
+            case kAXStaticTextRole, "AXHeading":
+                if let text = (values[3] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? labels.first {
+                    texts.append(text)
+                }
+            case kAXGroupRole, kAXProgressIndicatorRole, kAXTextAreaRole, "AXWebArea":
+                for text in labels where text.contains("%") || text.contains("％") {
+                    if texts.last != text { texts.append(text) }
+                }
+            case kAXButtonRole:
+                if reload == nil && labels.map(normalizedLabel).contains(where: reloadNames.contains) {
+                    reload = node
+                }
+            default: break
             }
-            if role == kAXButtonRole,
-               [title, description].compactMap({ $0?.lowercased() }).contains(where: reloadNames.contains) {
-                reload = node
-            }
-            pending.append(contentsOf: (values[4] as? [AXUIElement] ?? []).reversed())
+            return false
         }
         let enabled = reload.flatMap { attribute($0, kAXEnabledAttribute) as? Bool } ?? true
-        return (texts.joined(separator: "\n"), reload, enabled)
+        return PanelContents(text: texts.joined(separator: "\n"), reload: reload, reloadEnabled: enabled)
     }
 }
