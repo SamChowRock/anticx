@@ -149,7 +149,7 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
 
 ### 1. 单独运行「AI 额度」桌面端
 
-- **macOS**：在仓库根目录运行 `zsh install.sh --skip-antigravity --skip-codex`，仅安装并启动「AI 额度」。详见 [macOS 安装与使用说明](quota-meter/macos/README.md)。
+- **macOS 13+（Apple Silicon）**：解压 [AIQuotaMeter-macos-arm64.zip][macos-arm64-download]，将 `AI 额度.app` 拖入「应用程序」。此包使用临时签名，未经 Apple 公证，首次打开可能被系统拦截。也可从源码运行 `zsh install.sh --skip-antigravity --skip-codex`。详见 [macOS 安装与使用说明](quota-meter/macos/README.md)。
 - **Windows (x64)**：解压 [AIQuotaMeter-win-x64.zip][windows-x64-download] 后运行 `AIQuotaMeter.exe` → 详见 [Windows 安装与使用说明](quota-meter/windows/README.md)
 
 初次使用时按需连接数据源：
@@ -207,7 +207,7 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
 | ↳ [quota-meter/macos/](quota-meter/macos/README.md) | macOS 菜单栏应用源码（Swift）、`build.sh` 与 `AgentBridge/bridge.mjs` |
 | ↳ [quota-meter/windows/](quota-meter/windows/README.md) | Windows 托盘应用源码（.NET 10 / WinForms）、自检程序、`Publish.ps1` 与 AgentBridge 脚本 |
 | ↳ `quota-meter/build/` | 本机构建输出（含 macOS `AI 额度.app`） |
-| ↳ [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [Windows x64 自包含发行包][windows-x64-download] |
+| ↳ [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [macOS Apple Silicon][macos-arm64-download] · [Windows x64 自包含发行包][windows-x64-download] |
 | ↳ [quota-meter/docs/handoff/](quota-meter/docs/handoff/) | [macOS](quota-meter/docs/handoff/macos.md) 与 [Windows](quota-meter/docs/handoff/windows.md) 平台实现交接文档 |
 | [install.sh](install.sh) / [Install.ps1](Install.ps1) | 跨平台一键安装脚本，安装「AI 额度」桌面端、Antigravity Plugin 与 Codex Plugin |
 | [antigravity-plugin/](antigravity-plugin/anticx/README.md) | 独立可分发的 Antigravity Plugin（`anticx`）源码 |
@@ -234,4 +234,5 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
   .\quota-meter\windows\Publish.ps1
   ```
 
-[windows-x64-download]: https://github.com/SamChowRock/anticx/releases/download/v1.0.0/AIQuotaMeter-win-x64.zip
+[macos-arm64-download]: https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-macos-arm64.zip
+[windows-x64-download]: https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-win-x64.zip

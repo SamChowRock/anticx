@@ -4,7 +4,9 @@ macOS 菜单栏工具。菜单栏按 `Cx`、`A`、`cc`、`G` 显示四组独立�
 
 ## 打开与数据源
 
-双击 [AI 额度.app](../build/AI%20%E9%A2%9D%E5%BA%A6.app)（或在仓库根目录运行 `zsh install.sh` 安装到 `/Applications`）。应用启动后常驻菜单栏：
+在 Apple Silicon Mac（macOS 13 或更高版本）上，下载 [macOS arm64 发行包](https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-macos-arm64.zip)，解压后将 `AI 额度.app` 拖入「应用程序」并打开。此包使用临时签名，未经 Apple 公证，首次打开可能被系统拦截。Intel Mac 或希望自行构建的用户可在仓库根目录运行 `zsh install.sh --skip-antigravity --skip-codex`，需要 Apple Command Line Tools。
+
+应用启动后常驻菜单栏。首次使用时按需连接数据源。
 
 - **Codex**：使用本机已登录的 Codex CLI。主额度桶有 5 小时和每周两个窗口时会同时显示。
 - **Antigravity**：在终端运行 `agy login` 后点刷新，工具从 `agy usage --json` 读取该 CLI 账号的模型组额度（需 Antigravity CLI `1.5.22+`）。
@@ -17,7 +19,7 @@ macOS 菜单栏工具。菜单栏按 `Cx`、`A`、`cc`、`G` 显示四组独立�
 - **自动编排开关**：位于下拉面板顶部，状态写入 `~/Library/Application Support/AI Quota Meter/auto-orchestration`（`on`/`off`，默认关闭）。仅开启时才允许 AntiCX 技能、`takeover.py` 与 `bridge.mjs` 执行跨 Agent 协作与接力。
 - **后台接力实时状态与通知**：当 `takeover.py` 启动后台接管进程时，会实时更新 `~/Library/Application Support/AI Quota Meter/active-takeovers.json`：
   - 有活跃接力运行或回退续跑时，菜单栏最左侧会自动显示 `⇄ ·` 指示符（鼠标悬停可查看详情）；
-  - 下拉面板自动展开 **「后台接力」** 分区，展示仓库与分支、交接方向（`Codex → Antigravity` / `Antigravity → Codex`）、当前状态（`运行中…` / `增量续跑中…` / `回退新会话…` / `已完成` / `失败` / `已中断`）及「清除已完成」按钮；
+  - 下拉面板自动展开 **「后台接力」** 分区，展示仓库与分支、交接方向（`Codex → Antigravity` / `Antigravity → Codex`）、当前状态（`运行中…` / `增量续跑中…` / `回退新会话…` / `已完成` / `已取消` / `失败` / `已中断`）及「清除已完成」按钮；
   - 后台接力完成或异常退出时，自动推送一次 macOS 原生系统通知。
 
 ## 选择默认模型与 AgentBridge MCP

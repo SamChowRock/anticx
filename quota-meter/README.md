@@ -6,8 +6,8 @@
 | --- | --- |
 | [macos](macos/README.md) | macOS 菜单栏应用源码（SwiftUI）、构建脚本与 `AgentBridge/bridge.mjs`（支持独立上下文 MCP 与上游桥接合并） |
 | [windows](windows/README.md) | Windows 系统托盘应用源码（.NET 10 / WinForms）、自检程序、发布脚本与 `AgentBridge/bridge.mjs` |
-| [build](build/) | 本机构建输出，包括已签名的 [macOS 应用](build/AI%20%E9%A2%9D%E5%BA%A6.app) |
-| [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [Windows x64 自包含发行包](https://github.com/SamChowRock/anticx/releases/download/v1.0.0/AIQuotaMeter-win-x64.zip) |
+| `build/` | 本机构建输出，包括已签名的 `AI 额度.app` |
+| [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [macOS 13+ Apple Silicon](https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-macos-arm64.zip) · [Windows x64 自包含发行包](https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-win-x64.zip) |
 | [docs/handoff](docs/handoff/) | [macOS](docs/handoff/macos.md) 和 [Windows](docs/handoff/windows.md) 早期平台交接记录 |
 
 macOS 构建入口为 `zsh macos/build.sh`（或顶层 `zsh quota-meter/build.sh`）；Windows 构建入口为 `.\windows\Publish.ps1`。

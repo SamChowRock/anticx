@@ -1,6 +1,6 @@
 # AI 额度 Windows 版
 
-解压 Windows x64 发行包后启动 `AIQuotaMeter.exe`（或在仓库根目录运行 `.\Install.ps1` 一键安装），点击任务栏右下角的三色托盘图标。三个色条依次对应 Codex、Antigravity 和 Gemini。将鼠标悬停在图标上可查看各自最低剩余百分比及活跃接力状态。点开面板可切换「自动编排」总开关、监控后台接力进度、查看额度窗口与本地重置时间，并统一配置默认模型与推理档位。额度每 5 分钟自动检查一次，也可点击「刷新」或按 `Ctrl+R`。
+下载并解压 [Windows x64 发行包](https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-win-x64.zip) 后启动 `AIQuotaMeter.exe`（或在仓库根目录运行 `.\Install.ps1` 一键安装），点击任务栏右下角的三色托盘图标。三个色条依次对应 Codex、Antigravity 和 Gemini。将鼠标悬停在图标上可查看各自最低剩余百分比及活跃接力状态。点开面板可切换「自动编排」总开关、监控后台接力进度、查看额度窗口与本地重置时间，并统一配置默认模型与推理档位。额度每 5 分钟自动检查一次，也可点击「刷新」或按 `Ctrl+R`。
 
 ## 连接额度来源
 
@@ -16,7 +16,7 @@ Gemini 页面和剪贴板读数按窗口独立缓存。读数到重置时间即�
 
 - **自动编排开关**：位于托盘面板顶部（及右键菜单），状态保存在 `%LOCALAPPDATA%\AI Quota Meter\auto-orchestration`（`on`/`off`，默认关闭）。仅开启时才允许 AntiCX 技能、`takeover.py`、`Start-Antigravity.ps1` 与 `bridge.mjs` 执行跨 Agent 协作与接力。
 - **后台接力实时状态与气泡通知**：工具每 3 秒轻量检查 `%LOCALAPPDATA%\AI Quota Meter\active-takeovers.json` 与进程存活状态：
-  - 有活跃接力时托盘悬停文本自动前置 `⇄ ·` 指示符，面板顶部展示 **「后台接力」** 状态卡片（仓库与分支、交接方向、`运行中…` / `增量续跑中…` / `回退新会话…` / `已完成` / `失败` / `已中断` 及「清除已完成」按钮）；
+  - 有活跃接力时托盘悬停文本自动前置 `⇄ ·` 指示符，面板顶部展示 **「后台接力」** 状态卡片（仓库与分支、交接方向、`运行中…` / `增量续跑中…` / `回退新会话…` / `已完成` / `已取消` / `失败` / `已中断` 及「清除已完成」按钮）；
   - 后台接力完成或异常退出时，自动弹出 Windows 系统托盘气泡通知。
 
 ## 默认模型、推理档位与 AgentBridge MCP

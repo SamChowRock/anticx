@@ -1,6 +1,6 @@
 {
   "name": "anticx",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "AntiCX: in-chat task status, follow-ups, cancellation and replay, Codex ↔ Antigravity symmetric collaboration, read-only cross-review, and <= 10% low-quota worktree handoff integrated with AI Quota Meter (AI 额度).",
   "skills": "./skills/",
   "interface": {
