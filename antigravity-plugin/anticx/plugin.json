@@ -2,10 +2,10 @@
   "name": "anticx",
   "displayName": "AntiCX",
   "version": "1.0.0",
-  "description": "AntiCX: Codex ↔ Antigravity symmetric collaboration, read-only cross-review, and <= 10% low-quota worktree handoff integrated with AI Quota Meter (AI 额度).",
+  "description": "AntiCX: in-chat task status, follow-ups, cancellation and replay, Codex ↔ Antigravity symmetric collaboration, read-only cross-review, and <= 10% low-quota worktree handoff integrated with AI Quota Meter (AI 额度).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Check AntiCX and AI Quota Meter status",
+    "在主对话列出 AntiCX 协作任务、各 Agent 的进度和最近回复",
     "Run a read-only second-opinion code review with Codex before finalizing",
     "Prepare handoff.md and transfer this worktree when quota reaches 10%"
   ]

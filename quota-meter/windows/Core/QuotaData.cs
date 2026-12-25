@@ -67,7 +67,7 @@ public sealed record TakeoverItem(string Id, int? Pid, string RepoName, string B
     int? ExitCode = null, DateTimeOffset? UpdatedAt = null, string? Summary = null, string? LogPath = null)
 {
     public bool IsActive => State is "running" or "fallback";
-    public bool IsTerminal => State is "completed" or "failed" or "interrupted";
+    public bool IsTerminal => State is "completed" or "failed" or "interrupted" or "cancelled";
     public string DirectionLabel => $"{AgentName(FromAgent)} → {AgentName(Target)}";
 
     public string StateBadge => State switch
@@ -76,6 +76,7 @@ public sealed record TakeoverItem(string Id, int? Pid, string RepoName, string B
         "fallback" => "回退新会话…",
         "completed" => "已完成",
         "failed" => ExitCode is { } code ? $"失败 ({code})" : "失败",
+        "cancelled" => "已取消",
         "interrupted" => "已中断",
         _ => State
     };
@@ -109,7 +110,7 @@ public static class TakeoverParsers
                 && DateTimeOffset.TryParse(timestampText, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed)
                 ? parsed : null;
 
-            if (state is "completed" or "failed" or "interrupted"
+            if (state is "completed" or "failed" or "interrupted" or "cancelled"
                 && updatedAt is { } ts && (now - ts) > TimeSpan.FromHours(6))
                 continue;
 

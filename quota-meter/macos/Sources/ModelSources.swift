@@ -188,7 +188,7 @@ struct TakeoverItem: Sendable, Identifiable, Equatable {
     let logPath: String?
 
     var isActive: Bool { state == "running" || state == "fallback" }
-    var isTerminal: Bool { state == "completed" || state == "failed" || state == "interrupted" }
+    var isTerminal: Bool { state == "completed" || state == "failed" || state == "interrupted" || state == "cancelled" }
 
     var directionLabel: String {
         "\(Self.agentName(fromAgent)) → \(Self.agentName(target))"
@@ -204,6 +204,7 @@ struct TakeoverItem: Sendable, Identifiable, Equatable {
             return "已完成"
         case "failed":
             return exitCode.map { "失败 (\($0))" } ?? "失败"
+        case "cancelled": return "已取消"
         case "interrupted":
             return "已中断"
         default:
@@ -298,7 +299,7 @@ enum TakeoverMonitor {
                 effectiveState = "interrupted"
             }
             let updated = parseDate(item.completedAt ?? item.updatedAt ?? item.startedAt)
-            if (effectiveState == "completed" || effectiveState == "failed" || effectiveState == "interrupted"),
+            if (effectiveState == "completed" || effectiveState == "failed" || effectiveState == "interrupted" || effectiveState == "cancelled"),
                let updated, now.timeIntervalSince(updated) > 21_600 {
                 return nil
             }

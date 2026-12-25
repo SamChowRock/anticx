@@ -115,6 +115,8 @@ try
     var parsedTakeovers = preferences.ReadTakeovers(
         now: DateTimeOffset.Parse("2099-12-24T07:05:00Z"),
         isPidAlive: pid => pid == 100);
+    var cancelled = parsedTakeovers[0] with { State = "cancelled", ExitCode = 130 };
+    Check(cancelled.IsTerminal && cancelled.StateBadge == "已取消", "User cancellation is terminal");
     Check(parsedTakeovers.Count == 3
         && parsedTakeovers[0].Id == "run-live" && parsedTakeovers[0].IsActive && parsedTakeovers[0].StateBadge == "增量续跑中…"
         && parsedTakeovers[0].Summary == "执行：run_command" && parsedTakeovers[0].LogPath == "C:\\temp\\progress.log"

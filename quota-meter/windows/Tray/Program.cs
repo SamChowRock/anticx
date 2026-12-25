@@ -221,10 +221,11 @@ internal sealed class Tray : ApplicationContext
 
         foreach (var item in newlyFinished)
         {
-            var title = item.State == "completed" ? "AI 额度：后台接力已完成" : "AI 额度：后台接力异常结束";
+            var title = item.State == "cancelled" ? "AI 额度：后台接力已取消"
+                : item.State == "completed" ? "AI 额度：后台接力已完成" : "AI 额度：后台接力异常结束";
             var branchNote = string.IsNullOrEmpty(item.Branch) ? "" : $" ({item.Branch})";
             var body = $"{item.RepoName}{branchNote}：{item.DirectionLabel} {item.StateBadge}";
-            icon.ShowBalloonTip(5000, title, body, item.State == "completed" ? ToolTipIcon.Info : ToolTipIcon.Warning);
+            icon.ShowBalloonTip(5000, title, body, item.State is "completed" or "cancelled" ? ToolTipIcon.Info : ToolTipIcon.Warning);
         }
     }
 

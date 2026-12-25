@@ -65,6 +65,14 @@ export function serve({input, output}) {
                             self.assertTrue(r["result"].get("isError"), r)
                             self.assertNotIn("forwarded", r["result"])
 
+    def test_managed_task_batches_and_missing_script_never_reach_upstream(self):
+        self.toggle.write_text("on")
+        self.env["ANTICX_TASKS_PY"] = str(self.repo / "missing.py")
+        for bridge in BRIDGES:
+            response = self.rpc(bridge, [call("anticx_ask"), call("check_quota", 2)])
+            self.assertTrue(all("error" in result for result in response))
+            self.assertTrue(self.rpc(bridge, call("anticx_followup"))["result"]["isError"])
+
     def test_enabled_quota_request_still_reaches_upstream(self):
         self.toggle.write_text("on")
         for bridge in BRIDGES:

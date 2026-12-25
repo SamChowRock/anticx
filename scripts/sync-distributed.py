@@ -6,6 +6,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = ("antigravity-plugin/anticx", "codex-plugin/plugins/anticx")
 SOURCES = {
+    "agentbridge-kit/current/tasks.py": "tasks.py",
     "agentbridge-kit/current/takeover.py": "takeover.py",
     "agentbridge-kit/current/check_quota_meter.py": "check_quota_meter.py",
     "quota-meter/windows/AgentBridge/Start-Antigravity.ps1": "Start-Antigravity.ps1",

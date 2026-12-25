@@ -1,8 +1,34 @@
-# AntiCX（AI 额度与 Codex ↔ Antigravity 协作）
+# AntiCX · 在主对话里跟进其他 Agent
 
-用 **「AI 额度」（AI Quota Meter）** 在 macOS 菜单栏或 Windows 系统托盘查看 Codex、Antigravity 和 Gemini 还剩多少额度、何时重置。装好 AntiCX 插件后，还可以让 Codex 和 Antigravity 在额度不足时接手彼此的任务。
+在 **Codex 或 Antigravity** 里发起任务，直接看谁在处理、做到了哪一步、返回了什么。你可以继续追问、取消指定任务，或回放之前的协作记录。
 
-**[下载与快速开始](#下载与快速开始)** · [macOS 使用说明](quota-meter/macos/README.md) · [Windows 使用说明](quota-meter/windows/README.md)
+**[下载与快速开始](#下载与快速开始)** · [协作任务指南](docs/tasks.md) · [macOS](quota-meter/macos/README.md) · [Windows](quota-meter/windows/README.md)
+
+## 在 Codex 里试一次
+
+安装插件，在「AI 额度」中开启「自动编排」，登录 `agy` 并选好 Gemini 模型。然后在项目对话中输入：
+
+> 让 Gemini 只读复核“下单超时后直接重试”这个方案。只发这句话，不分享仓库。把进度和结论告诉我。
+
+主 Agent 会汇报任务编号和进度。收到回复后，继续说 **“追问它，怎么写回归测试？可以附上刚才的回复。”**
+
+以下是离线演示的任务记录节选，回复由测试程序模拟。实际聊天排版由主 Agent 决定。
+
+```text
+Codex → Gemini · 只读复核 · 已完成 · #1451b784 · gemini-demo
+任务  下单超时后直接重试，有什么风险？
+回复  超时后直接重试可能重复下单，建议复用同一个幂等键。
+
+Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
+任务  怎么写回归测试？
+回复  模拟两次并发提交，断言只生成一笔订单。
+```
+
+还可以直接说 **“列出正在运行的任务”**、**“取消刚才的复核”** 或 **“回放这次追问”**。主会话根据工具结果汇报，当前版本没有独立的子会话面板。[查看命令、授权范围与记录保存方式](docs/tasks.md)
+
+## 查看额度与后台接力
+
+用 **「AI 额度」（AI Quota Meter）** 查看 Codex、Antigravity 和 Gemini 的剩余额度与重置时间。额度不足时，Codex 和 Antigravity 可以在获得授权后接手彼此的任务。
 
 <p align="center">
   <img src="docs/screenshots/quota.png" width="380" alt="macOS 菜单栏 Cx 显示 72%。点开面板可见 Codex 的 5 小时额度剩余 72%，每周剩余 58%，下方可选默认模型和推理档位。">
@@ -67,7 +93,7 @@
 
 ### 3. 上下文共享、盲审与接力机制（`.anticx/`）
 
-所有任务级协作产物均保存在当前 worktree 的 `.anticx/` 目录（自动写入 `git rev-parse --git-path info/exclude`，兼容普通仓库与 `git worktree`）：
+项目交接文件保存在当前 worktree 的 `.anticx/` 目录（自动写入 `git rev-parse --git-path info/exclude`，兼容普通仓库与 `git worktree`）：
 
 | 文件 | 用途 |
 | --- | --- |
@@ -91,7 +117,7 @@
 - **会话归属**以结构化工作目录、工作区根目录或可验证的接力记录为准。允许同一仓库内的子目录，排除嵌套仓库、混合工作区和仅在正文中提到路径的记录。指定对话来源时只返回该来源。缺少工作区信息的日志不会被自动引用。
 - **升级和迁移**时，旧版没有归属标记的对话缓存、历史记录和无法验证的会话 ID 不再自动采用。原文件不会因安装而删除。复制或移动仓库后，若检查点或会话账本仍指向旧目录，工具会停止打包。请先单独保存旧的 `.anticx/`，再在新目录建立当前项目的交接记录。
 
-#### MCP 工具与 CLI 子命令对照（无 MCP 时 CLI 可独立完成全部操作）
+#### 上下文与接力工具对照
 
 | MCP 工具（`bridge.mjs`） | 等价 CLI 命令（`takeover.py`） | 说明 |
 | --- | --- | --- |
@@ -167,7 +193,7 @@
 ### 3. 接入 AgentBridge MCP（可选，推荐）
 
 - **macOS**：将 MCP 入口指向 [quota-meter/macos/AgentBridge/bridge.mjs](quota-meter/macos/AgentBridge/bridge.mjs)。
-  - **零依赖独立模式**：即使未安装 `@rodolfonobrega/agentbridge`，也可直接提供 `get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack` 四个上下文与盲审工具（支持换行 JSON-RPC 与 `Content-Length` 双帧协议）。
+  - **零依赖独立模式**：即使未安装 `@rodolfonobrega/agentbridge`，也可直接提供 `get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack` 四个上下文与盲审工具。仓库内桥接还可调用 Python [协作任务工具](docs/tasks.md)（支持换行 JSON-RPC 与 `Content-Length` 双帧协议）。
   - **完整桥接合并模式**：在同目录安装 `@rodolfonobrega/agentbridge` 后，自动合并暴露 `ask_agy`、`ask_codex`、`dispatch_*`、`check_quota` 等跨端调用工具，并实时读取 `AI Quota Meter/gemini-model` 最新配置。
 - **Windows**：可直接挂载 [quota-meter/windows/AgentBridge/bridge.mjs](quota-meter/windows/AgentBridge/bridge.mjs) 使用独立上下文工具，或在已安装本地 Node AgentBridge MCP 的前提下运行 [quota-meter/windows/AgentBridge/Connect-Codex.ps1](quota-meter/windows/AgentBridge/Connect-Codex.ps1) 联动完整桥接与托盘模型选择。
 

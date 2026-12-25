@@ -61,6 +61,9 @@ struct GeminiQuotaChecks {
               "version": 1,
               "items": [
                 {
+                  "id": "run-cancel", "state": "cancelled", "exit_code": 130
+                },
+                {
                   "id": "run-live",
                   "pid": 100,
                   "repo_name": "anticx",
@@ -77,13 +80,14 @@ struct GeminiQuotaChecks {
             }
             """.utf8).write(to: feedURL)
         let takeovers = TakeoverMonitor.read(at: feedURL, now: now, pidChecker: { $0 == 100 })
-        precondition(takeovers.count == 1)
+        precondition(takeovers.count == 2)
+        precondition(takeovers[1].isTerminal && takeovers[1].stateBadge == "已取消")
         precondition(takeovers[0].summary == "修改文件：QuotaMeter.swift")
         precondition(takeovers[0].logPath == "/tmp/progress.log")
         let lock = open(feedURL.path + ".lock", O_CREAT | O_RDWR, 0o600)
         precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
         TakeoverMonitor.clearFinished(at: feedURL, pidChecker: { _ in false })
-        precondition(TakeoverMonitor.read(at: feedURL, now: now, pidChecker: { _ in true }).count == 1)
+        precondition(TakeoverMonitor.read(at: feedURL, now: now, pidChecker: { _ in true }).count == 2)
         close(lock)
         TakeoverMonitor.clearFinished(at: feedURL, pidChecker: { _ in false })
         precondition(TakeoverMonitor.read(at: feedURL, now: now).isEmpty)

@@ -182,7 +182,8 @@ final class QuotaStore: ObservableObject {
         }
         for item in items {
             let content = UNMutableNotificationContent()
-            content.title = item.state == "completed" ? "AI 额度：后台接力已完成" : "AI 额度：后台接力异常结束"
+            content.title = item.state == "cancelled" ? "AI 额度：后台接力已取消"
+                : item.state == "completed" ? "AI 额度：后台接力已完成" : "AI 额度：后台接力异常结束"
             let branchNote = item.branch.isEmpty ? "" : " (\(item.branch))"
             content.body = "\(item.repoName)\(branchNote)：\(item.directionLabel) \(item.stateBadge)"
             content.sound = .default

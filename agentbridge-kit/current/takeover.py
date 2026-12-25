@@ -354,7 +354,7 @@ def _merge_takeover_feed(feed_path: Path, entry: dict[str, Any]) -> None:
     for item in items:
         item_id = str(item.get("id"))
         if item_id == entry_id:
-            if item.get("state") in {"completed", "failed", "interrupted"}:
+            if item.get("state") in {"completed", "failed", "interrupted", "cancelled"}:
                 return
             merged = dict(item)
             merged.update(entry)
@@ -374,7 +374,7 @@ def _merge_takeover_feed(feed_path: Path, entry: dict[str, Any]) -> None:
 
         # Prune finished items older than 24h
         comp_ts = parse_iso_timestamp(item.get("completed_at") or item.get("updated_at"))
-        if item.get("state") in {"completed", "failed", "interrupted"} and comp_ts and (now_ts - comp_ts) > 86400:
+        if item.get("state") in {"completed", "failed", "interrupted", "cancelled"} and comp_ts and (now_ts - comp_ts) > 86400:
             continue
         cleaned.append(item)
 
@@ -1596,6 +1596,7 @@ def build_agy_command(
     *,
     resume_session_id: str | None = None,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    review: bool = False,
 ) -> tuple[list[str], str | None]:
     agy = resolve_agy_bin(env)
     if agy is None:
@@ -1634,11 +1635,13 @@ def build_agy_command(
         str(agy),
         "--no-server",
         "--mode",
-        "auto",
+        "plan" if review else "auto",
         "--sandbox",
         "--settings",
         '{"useG1Credits":false,"modelProvider":""}',
     ]
+    if review:
+        cmd.append("--disable-slash-commands")
     if model is not None:
         cmd.extend(["--model", model])
     if resume_session_id:
@@ -1905,6 +1908,18 @@ def run_monitored_command(
     deadline: float,
     poll_interval: float = 1.0,
 ) -> int:
+    # A client requests cancellation by run ID. Only the supervisor owns
+    # the Popen handle and may terminate its child process group.
+    def cancel_requested() -> bool:
+        return progress_log_path.with_name("cancel.request").is_file()
+
+    def confirm_cancel() -> int:
+        progress_log_path.with_name("cancel.ack").touch()
+        append_progress_line(progress_log_path, "已取消，保留此前完成的改动。")
+        return 130
+
+    if cancel_requested():
+        return confirm_cancel()
     if time.monotonic() >= deadline:
         return 124
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1956,6 +1971,8 @@ def run_monitored_command(
                     emit_summary(short_summary, force=force)
             else:
                 log_line, short_summary = summarize_agy_output_line(raw_line)
+                if target == "gemini" and log_line:
+                    log_line = log_line.replace("[Antigravity]", "[Gemini]", 1)
                 if log_line:
                     append_progress_line(progress_log_path, log_line)
                 emit_summary(short_summary, force=force)
@@ -2004,6 +2021,10 @@ def run_monitored_command(
 
         try:
             while proc.poll() is None:
+                if cancel_requested():
+                    stop_agent_tree(proc)
+                    drain_streams(final=True)
+                    return confirm_cancel()
                 if time.monotonic() >= deadline:
                     stop_agent_tree(proc)
                     drain_streams(final=True)
@@ -2071,6 +2092,8 @@ def run_worker(spec_path: Path) -> int:
             (run_dir / "lock.ready").touch()
         if spec.get("wait_for_launcher") and sys.stdin.buffer.read(1) != b"1":
             raise RuntimeError("启动进程未完成初始化")
+        if not is_auto_orchestration_enabled():
+            raise RuntimeError("自动编排已关闭，未启动接力")
         resume_cmd: list[str] | None = spec.get("resume_cmd")
         fresh_cmd: list[str] = spec["fresh_cmd"]
         resumed_sid: str | None = spec.get("resume_session_id")
@@ -2103,7 +2126,8 @@ def run_worker(spec_path: Path) -> int:
             out_txt = resume_out.read_text(encoding="utf-8", errors="replace") if resume_out.is_file() else ""
             err_txt = resume_err.read_text(encoding="utf-8", errors="replace") if resume_err.is_file() else ""
 
-            if (exit_code != 124 and time.monotonic() < deadline and is_auto_orchestration_enabled()
+            if (exit_code not in (124, 130) and not (run_dir / "cancel.request").exists()
+                    and time.monotonic() < deadline and is_auto_orchestration_enabled()
                     and should_fallback_to_fresh(exit_code, f"{out_txt}\n{err_txt}", before_fp, after_fp)):
                 final_mode = "fresh_fallback"
                 append_progress_line(
@@ -2141,7 +2165,7 @@ def run_worker(spec_path: Path) -> int:
                     on_summary=lambda s: push_live_feed("fallback", final_mode, s),
                 )
             else:
-                if exit_code != 0:
+                if exit_code != 0 and not (run_dir / "cancel.ack").exists():
                     append_progress_line(
                         progress_log_path,
                         "续跑失败，未自动重试。请核对已有改动、命令执行记录和错误信息后再决定是否重新接力。",
@@ -2185,6 +2209,7 @@ def run_worker(spec_path: Path) -> int:
         info = read_json_file(run_json_path) or {}
         info["mode"] = final_mode
         info["exit_code"] = exit_code
+        info["cancelled"] = (run_dir / "cancel.ack").exists()
         info["timed_out"] = timed_out
         info["completed_at"] = now
         info["duration_sec"] = duration_sec
@@ -2221,6 +2246,7 @@ def run_worker(spec_path: Path) -> int:
                 "session_id": detected_sid,
                 "exit_code": exit_code,
                 "timed_out": timed_out,
+                "cancelled": info["cancelled"],
                 "duration_sec": duration_sec,
                 "start_head": start_head,
                 "end_head": end_head,
@@ -2231,6 +2257,9 @@ def run_worker(spec_path: Path) -> int:
 
         final_state = "completed" if exit_code == 0 else "failed"
         status_word = "已完成" if exit_code == 0 else f"异常退出 (exit {exit_code})"
+        if info["cancelled"]:
+            final_state = "cancelled"
+            status_word = "已取消"
         if timed_out:
             status_word = f"接力超时（{timeout_seconds} 秒）"
             append_progress_line(progress_log_path, status_word + "，已停止执行，未自动重试。")
@@ -2253,6 +2282,7 @@ def run_worker(spec_path: Path) -> int:
                 "mode": final_mode,
                 "state": final_state,
                 "timed_out": timed_out,
+                "cancelled": info["cancelled"],
                 "exit_code": exit_code,
                 "completed_at": now,
                 "files_touched_count": count,
@@ -2672,6 +2702,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         help="Target coding agent to take over the worktree (default: agy).",
     )
     parser.add_argument("--model", help="Optional model override; otherwise uses AI Quota Meter selection.")
+    parser.add_argument("--task", help="Short display label for the handoff (not sent to the agent).")
     parser.add_argument("--effort", help="Optional reasoning effort override for Codex takeover.")
     parser.add_argument("--test-output", type=Path, help="Optional file containing recent test output to pack.")
     parser.add_argument("--source-session", help="Optional outgoing session ID to record for later resume.")
@@ -2878,6 +2909,10 @@ def run_takeover_cli(argv: list[str]) -> int:
         mode = "resume" if resume_cmd else "fresh"
         info: dict[str, Any] = {
             "id": run_id,
+            "kind": "takeover",
+            "task": compact_one_line(args.task or "接管工作区并继续交接任务"),
+            "started_at": utc_now_iso(),
+            "supports_cancel": True,
             "timeout_seconds": args.timeout,
             "pid": child.pid,
             "from_agent": outgoing_agent,
@@ -2968,6 +3003,8 @@ def main() -> None:
     if len(sys.argv) >= 3 and sys.argv[1] == "--_worker":
         sys.exit(run_worker(Path(sys.argv[2])))
     if len(sys.argv) >= 2 and sys.argv[1] == "watch":
+        if not is_auto_orchestration_enabled():
+            sys.exit("AI 额度中的「自动编排」未开启。")
         sys.exit(cmd_watch(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "checkpoint":
         sys.exit(cmd_checkpoint(sys.argv[2:]))

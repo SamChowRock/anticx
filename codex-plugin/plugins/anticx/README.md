@@ -2,6 +2,8 @@
 
 将 **AntiCX**（**「AI 额度」（AI Quota Meter）** + Codex ↔ Antigravity 对称协作、结构化独立盲审、免污染上下文共享与 `<= 10%` 低额度双向接力）打包为标准 **OpenAI Codex Plugin** 与本地/Git Marketplace 目录。
 
+启用后直接在主对话中说“列出协作任务和当前进度”，也可以追问、取消或回放。[查看协作任务指南](../../../docs/tasks.md)
+
 ## 插件包含内容
 
 | 路径 | 作用 |
@@ -11,6 +13,7 @@
 | `plugins/anticx/assets/logo.svg` | 插件图标（128×128 矢量图） |
 | `plugins/anticx/skills/anticx/SKILL.md` | AntiCX 主协调技能：自动编排前置开关检查、动态模型与档位读取、`.anticx/` Checkpoint 账本、结构化盲审与 Session Delta 双向接力 |
 | `plugins/anticx/skills/anticx/scripts/check_quota_meter.py` | 只读环境自检脚本：检查「AI 额度」安装状态、自动编排开关与 CLI 路径，未安装时给出安装引导 |
+| `plugins/anticx/skills/anticx/scripts/tasks.py` | 在主会话中发起只读复核、查询进度、追问、取消和回放任务 |
 | `plugins/anticx/skills/anticx/scripts/takeover.py` | 跨平台双向接力与上下文脚本：支持 `--target agy\|codex`、`.anticx/` 自动脱敏打包、`checkpoint` / `transcript` / `review-pack` / `history` / `pack` 子命令、Session Delta `resume` 与菜单栏/托盘进度通知联动 |
 | `plugins/anticx/skills/anticx/scripts/Start-Antigravity.ps1` | Windows PowerShell Antigravity 接力启动脚本 |
 | `plugins/anticx/.mcp.example.json` | 可选的 MCP 桥接配置示例（直接指向 `bridge.mjs` 即可零依赖提供 4 个上下文与盲审工具；安装 `@rodolfonobrega/agentbridge` 后自动合并跨端调用工具） |
