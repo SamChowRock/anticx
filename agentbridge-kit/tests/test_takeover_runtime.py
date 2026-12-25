@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,20 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(run.get("completed_at"))
         return run
 
+    @staticmethod
+    def stop_worker(worker):
+        if worker.poll() is None:
+            worker.kill()
+        worker.wait(timeout=5)
+
+    def test_pid_probe_recognizes_live_and_exited_process(self):
+        is_alive = runpy.run_path(str(CLI))["is_pid_alive"]
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(self.stop_worker, worker)
+        self.assertTrue(is_alive(worker.pid))
+        self.stop_worker(worker)
+        self.assertFalse(is_alive(worker.pid))
+
     def test_simultaneous_progress_updates_keep_all_active_runs(self):
         script = """
 import os, runpy, sys, time
@@ -56,8 +71,14 @@ while not os.path.exists('go'): time.sleep(.01)
 for i in range(12):
     update(dict(id=sys.argv[2], state='running', pid=int(sys.argv[3]), summary=str(i)))
 """
-        workers = [subprocess.Popen([sys.executable, "-c", script, str(CLI), str(i), str(os.getpid())],
-                                   cwd=self.root, env=self.env) for i in range(12)]
+        workers = []
+        for i in range(12):
+            worker = subprocess.Popen([sys.executable, "-c", script, str(CLI), str(i), str(os.getpid())],
+                                      cwd=self.root, env=self.env)
+            # Always release the temporary working directory before cleanup,
+            # including when another worker times out or fails to start.
+            self.addCleanup(self.stop_worker, worker)
+            workers.append(worker)
         (self.root / "go").touch()
         for worker in workers:
             self.assertEqual(worker.wait(timeout=12), 0)

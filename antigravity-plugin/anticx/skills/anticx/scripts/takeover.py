@@ -25,7 +25,17 @@ if os.name == "posix":
 else:
     fcntl = None  # type: ignore[assignment]
 if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
     import msvcrt
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _kernel32.CloseHandle.restype = wintypes.BOOL
 else:
     msvcrt = None  # type: ignore[assignment]
 
@@ -127,17 +137,18 @@ def is_pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
     if sys.platform == "win32":
+        # Feed updates hold a cross-process lock. Poll the process handle
+        # directly instead of starting tasklist for every active entry.
+        synchronize = 0x00100000
+        handle = _kernel32.OpenProcess(synchronize, False, pid)
+        if not handle:
+            # ERROR_INVALID_PARAMETER means the PID is gone. In particular,
+            # access denied does not prove that the process exited.
+            return ctypes.get_last_error() != 87
         try:
-            out = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-                text=True,
-                capture_output=True,
-                timeout=3,
-                check=False,
-            ).stdout
-            return str(pid) in out
-        except (OSError, subprocess.SubprocessError):
-            return False
+            return _kernel32.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0 means exited
+        finally:
+            _kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
