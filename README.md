@@ -1,6 +1,19 @@
 # AntiCX（AI 额度与 Codex ↔ Antigravity 协作）
 
-跨平台 AI 额度监控与模型配置工具 **「AI 额度」（AI Quota Meter）**，配套 **Codex ↔ Antigravity** 对称协作插件（Antigravity Plugin / Codex Plugin）、免污染上下文共享层与低额度双向接力工具包。
+用 **「AI 额度」（AI Quota Meter）** 在 macOS 菜单栏或 Windows 系统托盘查看 Codex、Antigravity 和 Gemini 还剩多少额度、何时重置。装好 AntiCX 插件后，还可以让 Codex 和 Antigravity 在额度不足时接手彼此的任务。
+
+**[下载与快速开始](#下载与快速开始)** · [macOS 使用说明](quota-meter/macos/README.md) · [Windows 使用说明](quota-meter/windows/README.md)
+
+<p align="center">
+  <img src="docs/screenshots/quota.png" width="380" alt="macOS 菜单栏 Cx 显示 72%。点开面板可见 Codex 的 5 小时额度剩余 72%，每周剩余 58%，下方可选默认模型和推理档位。">
+  <img src="docs/screenshots/relay.png" width="380" alt="自动编排已开启，Codex 的 5 小时额度剩余 8%。菜单栏出现 ⇄，后台接力显示 Antigravity 正在接手任务，并提供日志入口。">
+</p>
+
+*macOS 局部截图，使用示例数据。菜单栏从左到右依次为 Codex（Cx）、Antigravity 的 Gemini 组（A）和第三方模型组（cc）、Gemini 聊天（G）。*
+
+1. **打开面板。** 在 macOS 点击菜单栏的额度数字，在 Windows 点击任务栏右下角的三色托盘图标。
+2. **查看额度，选择模型。** 图中的 `Cx 72%` 表示 Codex 的 5 小时额度还剩 72%。在额度下方选择「默认模型」和「推理档位」，无需开启「自动编排」。
+3. **按需开启接力。** 「自动编排」默认关闭。装好协作插件后，可在面板顶部打开开关。看到 `⇄` 时，展开面板查看「后台接力」中的任务方向和进度，点「日志」查看详情。
 
 ## 核心能力
 
@@ -110,7 +123,7 @@
 
 ### 1. 单独运行「AI 额度」桌面端
 
-- **macOS**：打开 [quota-meter/build/AI 额度.app](quota-meter/build/AI%20%E9%A2%9D%E5%BA%A6.app) → 详见 [macOS 安装与使用说明](quota-meter/macos/README.md)
+- **macOS**：在仓库根目录运行 `zsh install.sh --skip-antigravity --skip-codex`，仅安装并启动「AI 额度」。详见 [macOS 安装与使用说明](quota-meter/macos/README.md)。
 - **Windows (x64)**：解压 [AIQuotaMeter-win-x64.zip][windows-x64-download] 后运行 `AIQuotaMeter.exe` → 详见 [Windows 安装与使用说明](quota-meter/windows/README.md)
 
 初次使用时按需连接数据源：
@@ -167,7 +180,7 @@
 | [quota-meter/](quota-meter/README.md) | 「AI 额度」双平台源码、构建产物、发行包与平台交接记录 |
 | ↳ [quota-meter/macos/](quota-meter/macos/README.md) | macOS 菜单栏应用源码（Swift）、`build.sh` 与 `AgentBridge/bridge.mjs` |
 | ↳ [quota-meter/windows/](quota-meter/windows/README.md) | Windows 托盘应用源码（.NET 10 / WinForms）、自检程序、`Publish.ps1` 与 AgentBridge 脚本 |
-| ↳ [quota-meter/build/](quota-meter/build/) | 本机构建输出（含 macOS `AI 额度.app`） |
+| ↳ `quota-meter/build/` | 本机构建输出（含 macOS `AI 额度.app`） |
 | ↳ [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [Windows x64 自包含发行包][windows-x64-download] |
 | ↳ [quota-meter/docs/handoff/](quota-meter/docs/handoff/) | [macOS](quota-meter/docs/handoff/macos.md) 与 [Windows](quota-meter/docs/handoff/windows.md) 平台实现交接文档 |
 | [install.sh](install.sh) / [Install.ps1](Install.ps1) | 跨平台一键安装脚本，安装「AI 额度」桌面端、Antigravity Plugin 与 Codex Plugin |
