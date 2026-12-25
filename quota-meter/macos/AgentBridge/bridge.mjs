@@ -725,6 +725,63 @@ function readHandoffTranscript(root, args) {
             };
           }
         }
+        if (target === "agy" && existsSync(join(runDir, "result.json"))) {
+          try {
+            const raw = readFileSync(join(runDir, "result.json"), "utf8").trim();
+            let sessionId = null;
+            const turns = [];
+            const inspectObj = (obj) => {
+              if (!obj || typeof obj !== "object") return;
+              for (const container of [obj, obj.result, obj.step_update, obj.init]) {
+                if (!container || typeof container !== "object") continue;
+                if (!sessionId) {
+                  for (const k of ["conversationId", "conversation_id", "sessionId", "session_id", "thread_id", "id"]) {
+                    const v = container[k];
+                    if (typeof v === "string" && UUID_EXACT_RE.test(v.trim())) {
+                      sessionId = v.trim();
+                      break;
+                    }
+                  }
+                }
+              }
+              if (obj.event === "step_update") return;
+              for (const container of [obj, obj.result]) {
+                if (!container || typeof container !== "object") continue;
+                for (const k of ["response", "result", "output", "text", "content", "message"]) {
+                  if (typeof container[k] === "string" && container[k].trim()) {
+                    const cleaned = cleanTurnText(container[k]);
+                    if (cleaned) turns.push(["assistant", cleaned]);
+                    return;
+                  }
+                }
+              }
+            };
+            try {
+              inspectObj(JSON.parse(raw));
+            } catch {
+              for (const ln of raw.split(/\r?\n/)) {
+                if (!ln.trim()) continue;
+                try {
+                  inspectObj(JSON.parse(ln));
+                } catch {}
+              }
+            }
+            if (turns.length) {
+              return {
+                source: "last_run",
+                session_id: sessionId,
+                turns_count: turns.length,
+                transcript: formatTranscriptBudget(turns, {
+                  sourceLabel: "takeover-agy",
+                  sessionId,
+                  maxChars,
+                  tailTurns,
+                  query,
+                }),
+              };
+            }
+          } catch {}
+        }
         if (existsSync(join(runDir, "last_message.txt"))) {
           try {
             const msg = cleanTurnText(readFileSync(join(runDir, "last_message.txt"), "utf8"));

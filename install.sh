@@ -74,12 +74,16 @@ if [[ "${SKIP_APP}" -eq 0 ]]; then
       fi
       echo "==> Installing ${APP_NAME} to ${APP_DEST}..."
       killall QuotaMeter >/dev/null 2>&1 || true
+      for _ in {1..20}; do
+        pgrep -x QuotaMeter >/dev/null 2>&1 || break
+        sleep 0.1
+      done
       rm -rf "${APP_DEST}"
       cp -R "${BUILD_APP}" "${APP_DEST}"
       INSTALLED_ITEMS+=("AI 额度桌面端 -> ${APP_DEST}")
 
       if [[ "${NO_LAUNCH}" -eq 0 ]]; then
-        open -a "${APP_DEST}" || true
+        open "${APP_DEST}" || true
       fi
     else
       echo "Warning: ${BUILD_APP} not found; skipping desktop app install." >&2

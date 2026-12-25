@@ -54,6 +54,33 @@ struct GeminiQuotaChecks {
 
         precondition(Provider.allCases == [.codex, .antigravity, .gemini])
         precondition(MenuBarEntry.entries(from: [:]).map(\.code) == ["Cx", "A", "cc", "G"])
-        print("Gemini English and Chinese parsing, cache expiry and recovery, and provider order passed.")
+
+        let feedURL = directory.appendingPathComponent("active-takeovers.json")
+        try Data("""
+            {
+              "version": 1,
+              "items": [
+                {
+                  "id": "run-live",
+                  "pid": 100,
+                  "repo_name": "anticx",
+                  "branch": "main",
+                  "from_agent": "agy",
+                  "target": "codex",
+                  "mode": "fresh",
+                  "state": "running",
+                  "summary": "修改文件：QuotaMeter.swift",
+                  "log_path": "/tmp/progress.log",
+                  "updated_at": "2026-12-24T20:00:00Z"
+                }
+              ]
+            }
+            """.utf8).write(to: feedURL)
+        let takeovers = TakeoverMonitor.read(at: feedURL, now: now, pidChecker: { $0 == 100 })
+        precondition(takeovers.count == 1)
+        precondition(takeovers[0].summary == "修改文件：QuotaMeter.swift")
+        precondition(takeovers[0].logPath == "/tmp/progress.log")
+
+        print("Gemini English and Chinese parsing, cache expiry and recovery, takeover feed, and provider order passed.")
     }
 }

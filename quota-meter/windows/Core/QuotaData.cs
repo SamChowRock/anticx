@@ -64,7 +64,7 @@ public sealed record ModelCatalog(IReadOnlyList<ModelOption> Options, ModelSelec
 
 public sealed record TakeoverItem(string Id, int? Pid, string RepoName, string Branch,
     string FromAgent, string Target, string? Model, string Mode, string State,
-    int? ExitCode = null, DateTimeOffset? UpdatedAt = null)
+    int? ExitCode = null, DateTimeOffset? UpdatedAt = null, string? Summary = null, string? LogPath = null)
 {
     public bool IsActive => State is "running" or "fallback";
     public bool IsTerminal => State is "completed" or "failed" or "interrupted";
@@ -134,7 +134,9 @@ public static class TakeoverParsers
                 raw.Field("mode").Text() ?? "fresh",
                 state,
                 exitCode,
-                updatedAt));
+                updatedAt,
+                raw.Field("summary").Text()?.Trim(),
+                raw.Field("log_path").Text()?.Trim()));
         }
 
         return items

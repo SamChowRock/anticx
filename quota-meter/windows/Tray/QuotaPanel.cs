@@ -176,10 +176,33 @@ internal sealed class QuotaPanel : Form
             Add(left, Label(repoTitle, bold: true));
             Add(left, Label(item.DirectionLabel, muted: true));
             row.Controls.Add(left, 0, 0);
+            var right = new FlowLayoutPanel
+            {
+                AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
+                Margin = Padding.Empty, Anchor = AnchorStyles.Right
+            };
+            if (!string.IsNullOrWhiteSpace(item.LogPath))
+            {
+                var logButton = Button("日志");
+                var logPath = item.LogPath!;
+                logButton.Click += (_, _) =>
+                {
+                    try { Process.Start(new ProcessStartInfo(logPath) { UseShellExecute = true }); }
+                    catch { }
+                };
+                right.Controls.Add(logButton);
+            }
             var badge = Label(item.StateBadge, bold: true);
             badge.ForeColor = item.IsActive ? Active : item.State == "completed" ? Ok : Low;
-            row.Controls.Add(badge, 1, 0);
+            right.Controls.Add(badge);
+            row.Controls.Add(right, 1, 0);
             Add(card, row);
+            if (!string.IsNullOrWhiteSpace(item.Summary))
+            {
+                var summary = Label(item.Summary!, muted: true);
+                summary.MaximumSize = new Size(Scale(300), 0);
+                Add(card, summary);
+            }
         }
         return card;
     }

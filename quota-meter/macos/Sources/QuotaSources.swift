@@ -61,6 +61,13 @@ struct QuotaGroup: Identifiable, Sendable {
 
     var id: String { name.isEmpty ? "\(kind)" : name }
     var menuBarSummary: String { QuotaWindow.menuBarSummary(for: windows) }
+    var primaryRemaining: Double? {
+        windows.first { $0.kind == .fiveHour && $0.remaining != nil }?.remaining
+            ?? windows.first { $0.remaining != nil }?.remaining
+    }
+    var weeklyRemaining: Double? {
+        windows.first { $0.kind == .weekly && $0.remaining != nil }?.remaining
+    }
 
     var displayName: String {
         switch kind {
@@ -85,18 +92,35 @@ struct Reading: Sendable {
             .min { ($0.remaining ?? .infinity) < ($1.remaining ?? .infinity) }
     }
 
+    var primaryRemaining: Double? {
+        let all = groups.flatMap(\.windows)
+        return all.first { $0.kind == .fiveHour && $0.remaining != nil }?.remaining
+            ?? all.first { $0.remaining != nil }?.remaining
+    }
+
+    var weeklyRemaining: Double? {
+        groups.flatMap(\.windows).first { $0.kind == .weekly && $0.remaining != nil }?.remaining
+    }
+
     var menuBarSummary: String {
         QuotaWindow.menuBarSummary(for: groups.flatMap(\.windows))
     }
 
-    var antigravityGeminiSummary: String {
-        let group = groups.first { $0.kind == .antigravityGemini }
+    var antigravityGeminiGroup: QuotaGroup? {
+        groups.first { $0.kind == .antigravityGemini }
             ?? groups.first { $0.kind != .antigravityCC }
-        return group?.menuBarSummary ?? "—"
+    }
+
+    var antigravityCCGroup: QuotaGroup? {
+        groups.first { $0.kind == .antigravityCC }
+    }
+
+    var antigravityGeminiSummary: String {
+        antigravityGeminiGroup?.menuBarSummary ?? "—"
     }
 
     var antigravityCCSummary: String {
-        groups.first { $0.kind == .antigravityCC }?.menuBarSummary ?? "—"
+        antigravityCCGroup?.menuBarSummary ?? "—"
     }
 }
 
@@ -104,17 +128,65 @@ struct MenuBarEntry: Sendable, Identifiable {
     let code: String
     let title: String
     let summary: String
+    let primaryRemaining: Double?
+    let weeklyRemaining: Double?
+
+    init(
+        code: String,
+        title: String,
+        summary: String,
+        primaryRemaining: Double? = nil,
+        weeklyRemaining: Double? = nil
+    ) {
+        self.code = code
+        self.title = title
+        self.summary = summary
+        self.primaryRemaining = primaryRemaining
+        self.weeklyRemaining = weeklyRemaining
+    }
 
     var id: String { code }
     var menuBarText: String { "\(code) \(summary)" }
     var toolTipText: String { "\(title) (\(code)): \(summary)" }
 
+    func formattedPercent(includeSign: Bool = true) -> String {
+        guard let value = primaryRemaining else { return "—" }
+        if value > 0 && value < 1 { return includeSign ? "<1%" : "<1" }
+        let number = "\(Int(value.rounded(.down)))"
+        return includeSign ? "\(number)%" : number
+    }
+
     static func entries(from readings: [Provider: Reading]) -> [MenuBarEntry] {
-        [
-            MenuBarEntry(code: "Cx", title: "Codex", summary: readings[.codex]?.menuBarSummary ?? "—"),
-            MenuBarEntry(code: "A", title: "Antigravity", summary: readings[.antigravity]?.antigravityGeminiSummary ?? "—"),
-            MenuBarEntry(code: "cc", title: "Antigravity Claude", summary: readings[.antigravity]?.antigravityCCSummary ?? "—"),
-            MenuBarEntry(code: "G", title: "Gemini", summary: readings[.gemini]?.menuBarSummary ?? "—"),
+        let agy = readings[.antigravity]
+        return [
+            MenuBarEntry(
+                code: "Cx",
+                title: "Codex",
+                summary: readings[.codex]?.menuBarSummary ?? "—",
+                primaryRemaining: readings[.codex]?.primaryRemaining,
+                weeklyRemaining: readings[.codex]?.weeklyRemaining
+            ),
+            MenuBarEntry(
+                code: "A",
+                title: "Antigravity",
+                summary: agy?.antigravityGeminiSummary ?? "—",
+                primaryRemaining: agy?.antigravityGeminiGroup?.primaryRemaining,
+                weeklyRemaining: agy?.antigravityGeminiGroup?.weeklyRemaining
+            ),
+            MenuBarEntry(
+                code: "cc",
+                title: "Antigravity Claude",
+                summary: agy?.antigravityCCSummary ?? "—",
+                primaryRemaining: agy?.antigravityCCGroup?.primaryRemaining,
+                weeklyRemaining: agy?.antigravityCCGroup?.weeklyRemaining
+            ),
+            MenuBarEntry(
+                code: "G",
+                title: "Gemini",
+                summary: readings[.gemini]?.menuBarSummary ?? "—",
+                primaryRemaining: readings[.gemini]?.primaryRemaining,
+                weeklyRemaining: readings[.gemini]?.weeklyRemaining
+            ),
         ]
     }
 }

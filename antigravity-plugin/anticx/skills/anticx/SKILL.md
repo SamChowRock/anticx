@@ -95,9 +95,10 @@ python3 <skill_dir>/scripts/check_quota_meter.py
 
 1. **停写并记录关键状态**：结束当前阶段代码修改，更新 `.anticx/checkpoint.json`（`update_checkpoint`）与 `.anticx/handoff.md`（亦兼容自定义路径 `path/to/handoff.md`），写清验收条件、复现命令和未决事项（可将最近一次失败测试输出存入 `.anticx/last-test.log` 或通过 `--test-output` 传入）。即使因突发限额未能手写 `handoff.md`，`takeover.py` 也会自动采集 Git 实时快照并按预算截取本地原生会话日志合成兜底交接包 `.anticx/context-pack.md`。
 2. **复杂问题先只读梳理（按需）**：若跨模块行为未理清或复杂根因存疑，在进入代码写入前，可先用仍有额度的只读模型梳理调用链、根因证据、建议修改边界和验证步骤并写入交接记录。
-3. **启动另一端独立接管（支持切回时的 Session Delta 续跑）**：
-   - **Codex → Antigravity**：确认 `agy` 已登录且 `antigravity-model`（或「按协作规则」选出的模型组）有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py --target agy`（或显式传入 `[path/to/handoff.md]`；Windows 亦可用 `<skill_dir>/scripts/Start-Antigravity.ps1`）。
-   - **Antigravity → Codex**：确认 Codex CLI 可用且有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py --target codex`（底层以 `codex exec --approve-for-me` 独立后台运行，该参数已启用 `workspace-write` 沙箱，自动沿用「AI 额度」写入的 Codex 默认模型与档位）。
+3. **启动另一端独立接管并实时跟随进展（支持切回时的 Session Delta 续跑）**：
+   - **Codex → Antigravity**：确认 `agy` 已登录且 `antigravity-model`（或「按协作规则」选出的模型组）有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py --target agy --follow`（或显式传入 `[path/to/handoff.md]`；Windows 亦可用 `<skill_dir>/scripts/Start-Antigravity.ps1`）。
+   - **Antigravity → Codex**：确认 Codex CLI 可用且有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py --target codex --follow`（底层以 `codex exec --approve-for-me` 独立运行，该参数已启用 `workspace-write` 沙箱，自动沿用「AI 额度」写入的 Codex 默认模型与档位）。
+   - **实时可见（禁止静默盲等）**：加上 `--follow`（或在启动后立即运行 `python3 <skill_dir>/scripts/takeover.py watch [run_id]`）会在当前 Agent 终端流式输出接管方的实时步骤（消息摘要、修改文件、执行命令），同时后台把最新一步实时写入「AI 额度」面板的「后台接力」卡片与 `progress.log`；接管结束后自动唤醒主 Agent 汇总改动与验证结果。
    - **切回原 Agent 的增量续跑**：`takeover.py` 按 worktree 自动维护双端 `session_id` 与交接 `HEAD`；当从对端切回原 Agent 时，优先通过 `codex exec ... resume <id>` / `agy --resume <id>` 恢复原会话并仅注入期间 Git Delta 与 Checkpoint 变更，若原会话上下文已满或不可恢复则自动回退到新会话 + 完整交接包（需要强制全新会话时可传 `--no-resume`）。
    - **沙箱受限兜底**：若当前宿主沙箱禁止拉起外部脱离进程，运行 `python3 <skill_dir>/scripts/takeover.py pack --target <agy|codex>` 生成完整 `.anticx/handoff.md` 与 `.anticx/context-pack.md` 后，明确告知用户切到另一端继续。
-4. **单写互斥与接续**：接管进程运行期间，移交方暂停对该 worktree 的一切代码写入，仅在需要时读取结果日志汇总；确认接管进程结束后，先核对实际 Git 状态、`.anticx/checkpoint.json` 与交接记录再接续。
+4. **单写互斥与接续**：接管进程运行期间，移交方暂停对该 worktree 的一切代码写入，仅通过 `--follow` / `watch` 只读跟随进展；确认接管进程结束后，先核对实际 Git 状态、`.anticx/checkpoint.json` 与交接记录再汇报或接续。

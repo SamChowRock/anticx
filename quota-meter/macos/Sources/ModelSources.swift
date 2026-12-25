@@ -184,6 +184,8 @@ struct TakeoverItem: Sendable, Identifiable, Equatable {
     let state: String
     let exitCode: Int?
     let updatedAt: Date?
+    let summary: String?
+    let logPath: String?
 
     var isActive: Bool { state == "running" || state == "fallback" }
     var isTerminal: Bool { state == "completed" || state == "failed" || state == "interrupted" }
@@ -251,6 +253,7 @@ enum TakeoverMonitor {
         var updatedAt: String?
         var completedAt: String?
         var summary: String?
+        var logPath: String?
 
         enum CodingKeys: String, CodingKey {
             case id, pid, worktree, branch, target, model, mode, state, summary
@@ -260,6 +263,7 @@ enum TakeoverMonitor {
             case startedAt = "started_at"
             case updatedAt = "updated_at"
             case completedAt = "completed_at"
+            case logPath = "log_path"
         }
     }
 
@@ -313,7 +317,9 @@ enum TakeoverMonitor {
                 mode: item.mode ?? "fresh",
                 state: effectiveState,
                 exitCode: item.exitCode,
-                updatedAt: updated
+                updatedAt: updated,
+                summary: item.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                logPath: item.logPath?.trimmingCharacters(in: .whitespacesAndNewlines)
             )
         }
 

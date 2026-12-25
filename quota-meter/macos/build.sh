@@ -4,12 +4,18 @@ set -eu
 cd -- "${0:A:h}"
 build_dir="${PWD:h}/build"
 app="$build_dir/AI 额度.app"
-mkdir -p "$app/Contents/MacOS" "$build_dir/module-cache"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$build_dir/module-cache"
 /usr/bin/xcrun swiftc -O -parse-as-library \
     -target "$(/usr/bin/uname -m)-apple-macosx13.0" \
     -module-cache-path "$build_dir/module-cache" \
     Sources/*.swift -o "$app/Contents/MacOS/QuotaMeter"
 /bin/cp Info.plist "$app/Contents/Info.plist"
+
+if [[ -d Resources ]]; then
+    for asset in AppIcon.icns AppIconDark.png AppIconLight.png; do
+        [[ -f "Resources/$asset" ]] && /bin/cp "Resources/$asset" "$app/Contents/Resources/$asset"
+    done
+fi
 
 sign_with_local_identity() (
     umask 077

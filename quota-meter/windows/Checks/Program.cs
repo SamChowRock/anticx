@@ -82,7 +82,7 @@ try
         {
           "version": 1,
           "items": [
-            {"id": "run-live", "pid": 100, "repo_name": "anticx", "branch": "main", "from_agent": "codex", "target": "agy", "mode": "resume", "state": "running", "updated_at": "2099-12-24T07:00:00Z"},
+            {"id": "run-live", "pid": 100, "repo_name": "anticx", "branch": "main", "from_agent": "codex", "target": "agy", "mode": "resume", "state": "running", "summary": "执行：run_command", "log_path": "C:\\temp\\progress.log", "updated_at": "2099-12-24T07:00:00Z"},
             {"id": "run-dead", "pid": 200, "repo_name": "anticx", "branch": "main", "from_agent": "agy", "target": "codex", "mode": "fresh", "state": "running", "updated_at": "2099-12-24T06:55:00Z"},
             {"id": "run-done", "pid": 300, "repo_name": "demo", "branch": "feat", "from_agent": "codex", "target": "agy", "mode": "fresh", "state": "completed", "exit_code": 0, "completed_at": "2099-12-24T06:50:00Z"}
           ]
@@ -93,6 +93,7 @@ try
         isPidAlive: pid => pid == 100);
     Check(parsedTakeovers.Count == 3
         && parsedTakeovers[0].Id == "run-live" && parsedTakeovers[0].IsActive && parsedTakeovers[0].StateBadge == "增量续跑中…"
+        && parsedTakeovers[0].Summary == "执行：run_command" && parsedTakeovers[0].LogPath == "C:\\temp\\progress.log"
         && parsedTakeovers.Single(x => x.Id == "run-dead").State == "interrupted"
         && parsedTakeovers.Single(x => x.Id == "run-done").StateBadge == "已完成",
         "Takeover feed parsing and dead-PID reconciliation");

@@ -86,8 +86,26 @@ private func resetLabel(for window: QuotaWindow) -> String? {
     return "\(month + 1)月\(parts[2])日 \(parts[4]) 重置"
 }
 
+enum MenuBarStyle: String, CaseIterable, Identifiable {
+    case stacked
+    case clean
+    case bar
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .stacked: "双行堆叠"
+        case .clean: "单行精简"
+        case .bar: "数字+周条"
+        }
+    }
+}
+
 @MainActor
 final class QuotaStore: ObservableObject {
+    private static let menuBarStyleKey = "menuBarStyle"
+
     @Published private(set) var readings: [Provider: Reading] = [:]
     @Published private(set) var refreshing = false
     @Published private(set) var checkedAt: Date?
@@ -101,6 +119,15 @@ final class QuotaStore: ObservableObject {
     @Published private(set) var autoOrchestration = AutoOrchestration.isEnabled()
     @Published private(set) var autoOrchestrationMessage: String?
     @Published private(set) var takeovers: [TakeoverItem] = []
+    @Published var menuBarStyle: MenuBarStyle = MenuBarStyle(
+        rawValue: UserDefaults.standard.string(forKey: "menuBarStyle") ?? ""
+    ) ?? .stacked {
+        didSet {
+            guard menuBarStyle != oldValue else { return }
+            UserDefaults.standard.set(menuBarStyle.rawValue, forKey: Self.menuBarStyleKey)
+            onUpdate?()
+        }
+    }
     private var notifiedTakeoverIDs = Set<String>()
     private var lastTakeoverMtime: Date?
     private var requestedNotificationAuth = false
@@ -339,8 +366,17 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }()
     private var refreshTimer: Timer?
     private var takeoverTimer: Timer?
+    private var appearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { app, _ in
+            Task { @MainActor in
+                let isDark = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                if let icon = AppIconAssets.image(isDark: isDark) {
+                    app.applicationIconImage = icon
+                }
+            }
+        }
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePopover)
         statusItem.button?.setAccessibilityLabel("AI 额度")
@@ -360,6 +396,7 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appearanceObservation?.invalidate()
         refreshTimer?.invalidate()
         takeoverTimer?.invalidate()
     }
@@ -381,6 +418,9 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if panel.isVisible {
             panel.orderOut(nil)
         } else {
+            if store.readings[.gemini]?.action == .allowAccessibility, AXIsProcessTrusted() {
+                store.refresh()
+            }
             positionPanel()
             panel.makeKeyAndOrderFront(nil)
         }
@@ -401,28 +441,289 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
         let entries = MenuBarEntry.entries(from: store.readings)
         let activeTakeovers = store.takeovers.filter(\.isActive)
-        let prefix = activeTakeovers.isEmpty ? "" : (activeTakeovers.count > 1 ? "⇄\(activeTakeovers.count) · " : "⇄ · ")
-        statusItem.button?.attributedTitle = NSAttributedString(
-            string: prefix + entries.map(\.menuBarText).joined(separator: " · "),
-            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)]
+        MenuBarRenderer.apply(
+            to: button,
+            style: store.menuBarStyle,
+            entries: entries,
+            activeTakeovers: activeTakeovers
         )
         var tips = entries.map(\.toolTipText)
         for item in activeTakeovers {
-            tips.append("后台接力: \(item.repoName) (\(item.directionLabel)) \(item.stateBadge)")
+            let detail = (item.summary?.isEmpty == false) ? " — \(item.summary!)" : ""
+            tips.append("后台接力: \(item.repoName) (\(item.directionLabel)) \(item.stateBadge)\(detail)")
         }
-        statusItem.button?.toolTip = tips.joined(separator: "\n")
+        button.toolTip = tips.joined(separator: "\n")
+    }
+}
+
+@MainActor
+private enum MenuBarRenderer {
+    private static let warningThreshold = 20.0
+    private static let weeklyAlertThreshold = 15.0
+    private static let criticalThreshold = 10.0
+
+    static func apply(
+        to button: NSStatusBarButton,
+        style: MenuBarStyle,
+        entries: [MenuBarEntry],
+        activeTakeovers: [TakeoverItem]
+    ) {
+        let takeoverBadge = activeTakeovers.isEmpty
+            ? nil
+            : (activeTakeovers.count > 1 ? "⇄\(activeTakeovers.count)" : "⇄")
+
+        switch style {
+        case .stacked:
+            button.image = makeStackedImage(entries: entries)
+            button.imagePosition = .imageTrailing
+            button.attributedTitle = makeTakeoverPrefix(takeoverBadge)
+
+        case .clean:
+            button.image = nil
+            button.imagePosition = .noImage
+            button.attributedTitle = makeCleanSingleLine(entries: entries, takeoverBadge: takeoverBadge)
+
+        case .bar:
+            button.image = makeNumberWithWeeklyBarImage(entries: entries)
+            button.imagePosition = .imageTrailing
+            button.attributedTitle = makeTakeoverPrefix(takeoverBadge)
+        }
+    }
+
+    private static func makeTakeoverPrefix(_ badge: String?) -> NSAttributedString {
+        guard let badge else { return NSAttributedString(string: "") }
+        return NSAttributedString(
+            string: badge + " ",
+            attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)]
+        )
+    }
+
+    private static func valueColor(for value: Double?, isTemplate: Bool) -> NSColor {
+        guard let value else {
+            return (isTemplate ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.45)
+        }
+        if value <= criticalThreshold { return .systemRed }
+        if value <= warningThreshold { return .systemOrange }
+        return isTemplate ? .black : .labelColor
+    }
+
+    private static func hasAnyAlert(_ entries: [MenuBarEntry]) -> Bool {
+        entries.contains { entry in
+            (entry.primaryRemaining ?? 100) <= warningThreshold
+                || (entry.weeklyRemaining ?? 100) <= warningThreshold
+        }
+    }
+
+    // 方案一：双行堆叠（上行浅色小代号 + 下行 5h 真实百分比，4 列工整对齐）
+    private static func makeStackedImage(entries: [MenuBarEntry]) -> NSImage {
+        let isTemplate = !hasAnyAlert(entries)
+        let codeFont = NSFont.systemFont(ofSize: 7.5, weight: .medium)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        let colGap: CGFloat = 7.0
+        let hPad: CGFloat = 2.0
+
+        let colWidths: [CGFloat] = entries.map { entry in
+            let codeW = (entry.code as NSString).size(withAttributes: [.font: codeFont]).width
+            let valW = (entry.formattedPercent(includeSign: true) as NSString).size(withAttributes: [.font: valueFont]).width
+            return max(22.0, ceil(max(codeW, valW)) + 2.0)
+        }
+        let totalWidth = hPad * 2 + colWidths.reduce(0, +) + colGap * CGFloat(max(0, entries.count - 1))
+        let size = NSSize(width: totalWidth, height: 21)
+
+        let image = NSImage(size: size, flipped: true) { _ in
+            let labelColor = (isTemplate ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.55)
+            var x = hPad
+            for (index, entry) in entries.enumerated() {
+                let colW = colWidths[index]
+                let codeStr = entry.code as NSString
+                let codeSize = codeStr.size(withAttributes: [.font: codeFont])
+                let codeX = x + (colW - codeSize.width) / 2
+                codeStr.draw(
+                    at: NSPoint(x: codeX, y: 0.5),
+                    withAttributes: [.font: codeFont, .foregroundColor: labelColor]
+                )
+
+                if let weekly = entry.weeklyRemaining, weekly <= warningThreshold {
+                    let dotColor: NSColor = weekly <= criticalThreshold ? .systemRed : .systemOrange
+                    dotColor.setFill()
+                    let dotRect = NSRect(x: codeX + codeSize.width + 1.5, y: 2.5, width: 3.5, height: 3.5)
+                    NSBezierPath(ovalIn: dotRect).fill()
+                }
+
+                let valStr = entry.formattedPercent(includeSign: true) as NSString
+                let valSize = valStr.size(withAttributes: [.font: valueFont])
+                valStr.draw(
+                    at: NSPoint(x: x + (colW - valSize.width) / 2, y: 8.5),
+                    withAttributes: [
+                        .font: valueFont,
+                        .foregroundColor: valueColor(for: entry.primaryRemaining, isTemplate: isTemplate),
+                    ]
+                )
+                x += colW + colGap
+            }
+            return true
+        }
+        image.isTemplate = isTemplate
+        return image
+    }
+
+    // 方案二：单行轻重分级（小号浅灰代号 + 大号等宽 5h 数字，去掉 5h/w 与 · 噪音）
+    private static func makeCleanSingleLine(entries: [MenuBarEntry], takeoverBadge: String?) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let codeFont = NSFont.systemFont(ofSize: 9.5, weight: .regular)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .semibold)
+        let subFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+        let sepFont = NSFont.systemFont(ofSize: 10.0, weight: .regular)
+
+        if let takeoverBadge {
+            result.append(NSAttributedString(
+                string: takeoverBadge + "  ",
+                attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)]
+            ))
+        }
+
+        for (index, entry) in entries.enumerated() {
+            if index > 0 {
+                result.append(NSAttributedString(string: "  ", attributes: [.font: sepFont]))
+            }
+            result.append(NSAttributedString(
+                string: entry.code + " ",
+                attributes: [.font: codeFont, .foregroundColor: NSColor.secondaryLabelColor]
+            ))
+
+            var valueAttrs: [NSAttributedString.Key: Any] = [.font: valueFont]
+            if let value = entry.primaryRemaining {
+                if value <= criticalThreshold {
+                    valueAttrs[.foregroundColor] = NSColor.systemRed
+                } else if value <= warningThreshold {
+                    valueAttrs[.foregroundColor] = NSColor.systemOrange
+                }
+            } else {
+                valueAttrs[.foregroundColor] = NSColor.secondaryLabelColor
+            }
+            result.append(NSAttributedString(string: entry.formattedPercent(includeSign: true), attributes: valueAttrs))
+
+            if let weekly = entry.weeklyRemaining, weekly <= weeklyAlertThreshold {
+                let wText = weekly > 0 && weekly < 1 ? "<1" : "\(Int(weekly.rounded(.down)))"
+                let wColor: NSColor = weekly <= criticalThreshold ? .systemRed : .systemOrange
+                result.append(NSAttributedString(
+                    string: " w\(wText)",
+                    attributes: [.font: subFont, .foregroundColor: wColor]
+                ))
+            }
+        }
+        return result
+    }
+
+    // 方案三：5h 数字 + 周额度贴底细条（数字专注 5h，底条静默表达每周水位）
+    private static func makeNumberWithWeeklyBarImage(entries: [MenuBarEntry]) -> NSImage {
+        let isTemplate = !hasAnyAlert(entries)
+        let codeFont = NSFont.systemFont(ofSize: 9.0, weight: .medium)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .semibold)
+        let pairGap: CGFloat = 2.0
+        let colGap: CGFloat = 8.0
+        let hPad: CGFloat = 2.0
+
+        struct Layout {
+            let codeSize: NSSize
+            let valSize: NSSize
+            let width: CGFloat
+        }
+        let layouts: [Layout] = entries.map { entry in
+            let cSize = (entry.code as NSString).size(withAttributes: [.font: codeFont])
+            let vSize = (entry.formattedPercent(includeSign: false) as NSString).size(withAttributes: [.font: valueFont])
+            return Layout(codeSize: cSize, valSize: vSize, width: ceil(cSize.width + pairGap + vSize.width))
+        }
+        let totalWidth = hPad * 2 + layouts.map(\.width).reduce(0, +) + colGap * CGFloat(max(0, entries.count - 1))
+        let size = NSSize(width: totalWidth, height: 20)
+
+        let image = NSImage(size: size, flipped: true) { _ in
+            let labelColor = (isTemplate ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.55)
+            let trackColor = (isTemplate ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.20)
+            var x = hPad
+            for (index, entry) in entries.enumerated() {
+                let layout = layouts[index]
+                let codeStr = entry.code as NSString
+                let valStr = entry.formattedPercent(includeSign: false) as NSString
+
+                codeStr.draw(
+                    at: NSPoint(x: x, y: 3.5),
+                    withAttributes: [.font: codeFont, .foregroundColor: labelColor]
+                )
+                valStr.draw(
+                    at: NSPoint(x: x + layout.codeSize.width + pairGap, y: 1.5),
+                    withAttributes: [
+                        .font: valueFont,
+                        .foregroundColor: valueColor(for: entry.primaryRemaining, isTemplate: isTemplate),
+                    ]
+                )
+
+                let barRect = NSRect(x: x, y: 16.5, width: layout.width, height: 2.2)
+                trackColor.setFill()
+                NSBezierPath(roundedRect: barRect, xRadius: 1.1, yRadius: 1.1).fill()
+
+                let barValue = entry.weeklyRemaining ?? entry.primaryRemaining
+                if let barValue {
+                    let fraction = max(0.0, min(1.0, barValue / 100.0))
+                    let fillW = barValue > 0 ? max(3.0, layout.width * fraction) : 0
+                    if fillW > 0 {
+                        let fillRect = NSRect(x: x, y: 16.5, width: fillW, height: 2.2)
+                        let barFill: NSColor = if barValue <= criticalThreshold {
+                            .systemRed
+                        } else if barValue <= warningThreshold {
+                            .systemOrange
+                        } else {
+                            (isTemplate ? NSColor.black : NSColor.labelColor).withAlphaComponent(0.65)
+                        }
+                        barFill.setFill()
+                        NSBezierPath(roundedRect: fillRect, xRadius: 1.1, yRadius: 1.1).fill()
+                    }
+                }
+                x += layout.width + colGap
+            }
+            return true
+        }
+        image.isTemplate = isTemplate
+        return image
+    }
+}
+
+@MainActor
+private enum AppIconAssets {
+    private static let lightImage: NSImage? = load("AppIconLight")
+    private static let darkImage: NSImage? = load("AppIconDark")
+
+    private static func load(_ name: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png") else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    static func image(isDark: Bool) -> NSImage? {
+        isDark ? (darkImage ?? lightImage) : (lightImage ?? darkImage)
     }
 }
 
 private struct QuotaPopover: View {
     @ObservedObject var store: QuotaStore
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label("AI 额度", systemImage: "gauge")
+            HStack(spacing: 7) {
+                if let icon = AppIconAssets.image(isDark: colorScheme == .dark) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 22, height: 22)
+                } else {
+                    Image(systemName: "gauge")
+                        .font(.headline)
+                }
+                Text("AI 额度")
                     .font(.headline)
                 Spacer()
                 if store.refreshing {
@@ -459,6 +760,22 @@ private struct QuotaPopover: View {
                 if let message = store.autoOrchestrationMessage {
                     Text(message).font(.caption).foregroundStyle(.secondary)
                 }
+                HStack(spacing: 8) {
+                    Text("顶栏样式")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Picker("顶栏样式", selection: $store.menuBarStyle) {
+                        ForEach(MenuBarStyle.allCases) { style in
+                            Text(style.shortLabel).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 196)
+                }
+                .padding(.top, 5)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
@@ -507,19 +824,38 @@ private struct QuotaPopover: View {
                 }
             }
             ForEach(store.takeovers) { item in
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(item.branch.isEmpty ? item.repoName : "\(item.repoName) · \(item.branch)")
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Text(item.directionLabel)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.branch.isEmpty ? item.repoName : "\(item.repoName) · \(item.branch)")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(item.directionLabel)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 6)
+                        HStack(spacing: 6) {
+                            if let logPath = item.logPath, !logPath.isEmpty {
+                                Button("日志") {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption2)
+                                .help("打开实时接力日志")
+                            }
+                            Text(item.stateBadge)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(takeoverBadgeColor(for: item))
+                        }
+                    }
+                    if let summary = item.summary, !summary.isEmpty {
+                        Text(summary)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 6)
-                    Text(item.stateBadge)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(takeoverBadgeColor(for: item))
                 }
             }
         }

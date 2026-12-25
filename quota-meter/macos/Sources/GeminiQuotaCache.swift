@@ -3,8 +3,9 @@ import Foundation
 struct GeminiQuotaCache {
     let url: URL
 
-    static let local = GeminiQuotaCache(url: FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/AI Quota Meter/gemini-quota-cache.json"))
+    static var local: GeminiQuotaCache {
+        GeminiQuotaCache(url: AutoOrchestration.preferencesDirectory.appendingPathComponent("gemini-quota-cache.json"))
+    }
     private static let lock = NSLock()
 
     private struct Entry: Codable {

@@ -843,16 +843,27 @@ def parse_agy_result_json(path: Path) -> tuple[str | None, list[tuple[str, str]]
 
     def inspect_obj(obj: dict[str, Any]) -> None:
         nonlocal conv_id
-        for key in ("conversationId", "conversation_id", "sessionId", "session_id", "thread_id", "id"):
-            val = obj.get(key)
-            if isinstance(val, str) and UUID_RE.fullmatch(val.strip()):
-                conv_id = val.strip()
-                break
-        for key in ("response", "result", "output", "text", "content", "message"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                turns.append(("assistant", clean_turn_text(val)))
-                break
+        containers = [obj]
+        for nested_key in ("result", "step_update", "init"):
+            nested = obj.get(nested_key)
+            if isinstance(nested, dict):
+                containers.append(nested)
+        for container in containers:
+            if conv_id is None:
+                for key in ("conversationId", "conversation_id", "sessionId", "session_id", "thread_id", "id"):
+                    val = container.get(key)
+                    if isinstance(val, str) and UUID_RE.fullmatch(val.strip()):
+                        conv_id = val.strip()
+                        break
+        event_name = obj.get("event")
+        if event_name == "step_update":
+            return
+        for container in containers:
+            for key in ("response", "result", "output", "text", "content", "message"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    turns.append(("assistant", clean_turn_text(val)))
+                    return
 
     try:
         parsed = json.loads(raw)
@@ -1505,7 +1516,7 @@ def build_agy_command(
         cmd.extend(["--model", model])
     if resume_session_id:
         cmd.extend(["--resume", resume_session_id])
-    cmd.extend(["--output-format", "json", "--print-timeout", "1200s", "-p", prompt])
+    cmd.extend(["--output-format", "stream-json", "--print-timeout", "1200s", "-p", prompt])
     return cmd, model
 
 
@@ -1567,6 +1578,253 @@ def agent_display_name(agent: str) -> str:
     return "Antigravity" if agent == "agy" else "Codex"
 
 
+def compact_one_line(text: str, limit: int = 84) -> str:
+    cleaned = " ".join(redact_secrets(text).split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def format_local_clock() -> str:
+    return datetime.now().strftime("%H:%M:%S")
+
+
+def summarize_codex_event(ev: dict[str, Any]) -> tuple[str | None, str | None]:
+    ev_type = ev.get("type")
+    item = ev.get("item")
+    if not isinstance(item, dict):
+        return None, None
+    item_type = item.get("type")
+
+    if item_type == "agent_message" and ev_type == "item.completed":
+        text = str(item.get("text") or "").strip()
+        if not text:
+            return None, None
+        redacted = redact_secrets(text)
+        return f"[Codex] {redacted}", compact_one_line(redacted, 72)
+
+    if item_type == "file_change" and ev_type in {"item.started", "item.completed"}:
+        changes = item.get("changes")
+        if not isinstance(changes, list) or not changes:
+            return None, None
+        names: list[str] = []
+        details: list[str] = []
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            path_str = str(change.get("path") or "")
+            name = os.path.basename(path_str) if path_str else ""
+            kind = str(change.get("kind") or "update")
+            if name:
+                names.append(name)
+                details.append(f"{kind}:{name}")
+        if not details:
+            return None, None
+        verb = "修改文件" if ev_type == "item.completed" else "正在修改"
+        shown = ", ".join(names[:3])
+        extra = f" 等 {len(names)} 个文件" if len(names) > 3 else ""
+        if ev_type == "item.completed":
+            return f"[Files] {', '.join(details)}", compact_one_line(f"{verb}：{shown}{extra}", 72)
+        return None, compact_one_line(f"{verb}：{shown}{extra}", 72)
+
+    if item_type == "command_execution":
+        cmd = compact_one_line(str(item.get("command") or ""), 110)
+        if not cmd:
+            return None, None
+        if ev_type == "item.started":
+            return f"[Run] {cmd}", compact_one_line(f"执行：{cmd}", 72)
+        if ev_type == "item.completed":
+            exit_code = item.get("exit_code")
+            return (
+                f"[Cmd exit={exit_code}] {cmd}",
+                compact_one_line(f"命令完成 (exit {exit_code})：{cmd}", 72),
+            )
+
+    return None, None
+
+
+def summarize_agy_output_line(line: str) -> tuple[str | None, str | None]:
+    stripped = line.strip()
+    if not stripped:
+        return None, None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        event = parsed.get("event")
+        if event == "init":
+            return "[Antigravity] 会话已初始化", "Antigravity 会话已启动"
+        if event == "step_update":
+            upd = parsed.get("step_update")
+            if not isinstance(upd, dict):
+                return None, None
+            step_type = str(upd.get("step_type") or "").strip()
+            state = str(upd.get("state") or "").strip().upper()
+            if not step_type or step_type == "user_input":
+                return None, None
+            if step_type == "agent_response":
+                if state == "DONE":
+                    return "[Antigravity] 完成一轮回复", "Antigravity 完成一轮回复"
+                return None, None
+            tool_name = str(upd.get("tool_name") or upd.get("name") or "").strip()
+            label = f"{step_type}:{tool_name}" if tool_name else step_type
+            if state in {"ACTIVE", "RUNNING", "PENDING"}:
+                return f"[Antigravity] 执行 {label}…", compact_one_line(f"执行：{label}", 72)
+            if state in {"DONE", "COMPLETED", "ERROR", "FAILED"}:
+                return f"[Antigravity] {label} ({state})", compact_one_line(f"步骤 {label} ({state})", 72)
+            return None, None
+        if event == "result":
+            res = parsed.get("result")
+            if isinstance(res, dict):
+                resp = res.get("response")
+                status = str(res.get("status") or "").strip()
+                if isinstance(resp, str) and resp.strip():
+                    redacted = redact_secrets(resp.strip())
+                    return f"[Antigravity] {redacted}", compact_one_line(redacted, 72)
+                if status:
+                    return f"[Antigravity] status={status}", compact_one_line(f"Antigravity 状态：{status}", 72)
+            return None, None
+
+        for key in ("response", "message", "text", "error"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                redacted = redact_secrets(val.strip())
+                return f"[Antigravity] {redacted}", compact_one_line(redacted, 72)
+        status = parsed.get("status")
+        if isinstance(status, str) and status.strip():
+            return f"[Antigravity] status={status}", compact_one_line(f"Antigravity 状态：{status}", 72)
+        return None, None
+    redacted = redact_secrets(stripped)
+    return f"[Antigravity] {redacted}", compact_one_line(redacted, 72)
+
+
+def append_progress_line(progress_log_path: Path, message: str) -> None:
+    if not message:
+        return
+    try:
+        progress_log_path.parent.mkdir(parents=True, exist_ok=True)
+        line = f"[{format_local_clock()}] {redact_secrets(message)}\n"
+        with progress_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+    except OSError:
+        pass
+
+
+def run_monitored_command(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    stdout_path: Path,
+    stderr_path: Path,
+    stderr_mode: str,
+    target: str,
+    progress_log_path: Path,
+    on_summary: Any,
+    poll_interval: float = 1.0,
+) -> int:
+    stdout_path.parent.mkdir(parents=True, exist_ok=True)
+    stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    stderr_start = stderr_path.stat().st_size if (stderr_mode == "a" and stderr_path.is_file()) else 0
+
+    with stdout_path.open("w", encoding="utf-8") as out_h, stderr_path.open(stderr_mode, encoding="utf-8") as err_h:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_h,
+            stderr=err_h,
+        )
+        out_offset = 0
+        out_buf = b""
+        err_offset = stderr_start
+        err_buf = b""
+        last_summary: str | None = None
+        last_feed_ts = 0.0
+
+        def emit_summary(summary_text: str | None, force: bool = False) -> None:
+            nonlocal last_summary, last_feed_ts
+            if not summary_text or summary_text == last_summary:
+                return
+            now_ts = time.time()
+            if not force and (now_ts - last_feed_ts) < 1.2:
+                return
+            last_summary = summary_text
+            last_feed_ts = now_ts
+            try:
+                on_summary(summary_text)
+            except Exception:
+                pass
+
+        def handle_stdout_line(raw_line: str, *, force: bool) -> None:
+            if target == "codex":
+                try:
+                    ev = json.loads(raw_line)
+                except ValueError:
+                    ev = None
+                if isinstance(ev, dict):
+                    log_line, short_summary = summarize_codex_event(ev)
+                    if log_line:
+                        append_progress_line(progress_log_path, log_line)
+                    emit_summary(short_summary, force=force)
+            else:
+                log_line, short_summary = summarize_agy_output_line(raw_line)
+                if log_line:
+                    append_progress_line(progress_log_path, log_line)
+                emit_summary(short_summary, force=force)
+
+        def drain_streams(final: bool = False) -> None:
+            nonlocal out_offset, out_buf, err_offset, err_buf
+            if stdout_path.is_file():
+                try:
+                    with stdout_path.open("rb") as reader:
+                        reader.seek(out_offset)
+                        chunk = reader.read()
+                        out_offset = reader.tell()
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    out_buf += chunk
+                    while b"\n" in out_buf:
+                        raw_bytes, out_buf = out_buf.split(b"\n", 1)
+                        handle_stdout_line(raw_bytes.decode("utf-8", errors="replace"), force=final)
+                if final and out_buf:
+                    tail_line = out_buf.decode("utf-8", errors="replace")
+                    if tail_line.strip():
+                        handle_stdout_line(tail_line, force=True)
+                    out_buf = b""
+
+            if stderr_path.is_file():
+                try:
+                    with stderr_path.open("rb") as reader:
+                        reader.seek(err_offset)
+                        chunk = reader.read()
+                        err_offset = reader.tell()
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    err_buf += chunk
+                    while b"\n" in err_buf:
+                        raw_bytes, err_buf = err_buf.split(b"\n", 1)
+                        cleaned = raw_bytes.decode("utf-8", errors="replace").strip()
+                        if cleaned and not cleaned.startswith("Reading additional input from stdin"):
+                            append_progress_line(progress_log_path, f"[stderr] {cleaned}")
+                if final and err_buf:
+                    cleaned = err_buf.decode("utf-8", errors="replace").strip()
+                    if cleaned and not cleaned.startswith("Reading additional input from stdin"):
+                        append_progress_line(progress_log_path, f"[stderr] {cleaned}")
+                    err_buf = b""
+
+        while proc.poll() is None:
+            drain_streams(final=False)
+            time.sleep(poll_interval)
+        drain_streams(final=True)
+        return proc.returncode
+
+
 def run_worker(spec_path: Path) -> int:
     spec = read_json_file(spec_path)
     if not spec:
@@ -1583,6 +1841,7 @@ def run_worker(spec_path: Path) -> int:
     branch = str(spec.get("branch") or git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]))
     result_path = Path(spec["result"])
     diagnostics_path = Path(spec["diagnostics"])
+    progress_log_path = Path(spec.get("progress_log") or (run_dir / "progress.log"))
     run_json_path = run_dir / "run.json"
     env = dict(spec.get("env") or os.environ)
     started_ts = time.time()
@@ -1596,6 +1855,26 @@ def run_worker(spec_path: Path) -> int:
         except OSError:
             return 2
 
+    def push_live_feed(state_name: str, mode_name: str, summary_text: str) -> None:
+        update_active_takeovers_feed(
+            {
+                "id": run_id,
+                "pid": os.getpid(),
+                "worktree": str(root),
+                "repo_name": root.name,
+                "branch": branch,
+                "from_agent": from_agent,
+                "target": target,
+                "model": selected_model,
+                "mode": mode_name,
+                "state": state_name,
+                "exit_code": None,
+                "completed_at": None,
+                "log_path": str(progress_log_path),
+                "summary": summary_text,
+            }
+        )
+
     try:
         resume_cmd: list[str] | None = spec.get("resume_cmd")
         fresh_cmd: list[str] = spec["fresh_cmd"]
@@ -1603,27 +1882,37 @@ def run_worker(spec_path: Path) -> int:
         final_mode = "resume" if resume_cmd else "fresh"
         exit_code = 1
 
+        append_progress_line(
+            progress_log_path,
+            f"开始接力：{agent_display_name(from_agent)} → {agent_display_name(target)} "
+            f"(mode={final_mode}, repo={root.name}, branch={branch})",
+        )
+
         if resume_cmd:
             before_fp = worktree_fingerprint(root)
             resume_out = run_dir / "resume_attempt.stdout"
             resume_err = run_dir / "resume_attempt.stderr"
-            with resume_out.open("w", encoding="utf-8") as out_h, resume_err.open("w", encoding="utf-8") as err_h:
-                proc = subprocess.run(
-                    resume_cmd,
-                    cwd=root,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out_h,
-                    stderr=err_h,
-                    check=False,
-                )
-            exit_code = proc.returncode
+            exit_code = run_monitored_command(
+                resume_cmd,
+                cwd=root,
+                env=env,
+                stdout_path=resume_out,
+                stderr_path=resume_err,
+                stderr_mode="w",
+                target=target,
+                progress_log_path=progress_log_path,
+                on_summary=lambda s: push_live_feed("running", "resume", s),
+            )
             after_fp = worktree_fingerprint(root)
             out_txt = resume_out.read_text(encoding="utf-8", errors="replace") if resume_out.is_file() else ""
             err_txt = resume_err.read_text(encoding="utf-8", errors="replace") if resume_err.is_file() else ""
 
             if should_fallback_to_fresh(exit_code, f"{out_txt}\n{err_txt}", before_fp, after_fp):
                 final_mode = "fresh_fallback"
+                append_progress_line(
+                    progress_log_path,
+                    f"增量续跑失败 (exit={exit_code})，自动回退到新会话 + 完整交接包…",
+                )
                 with diagnostics_path.open("a", encoding="utf-8") as diag_h:
                     diag_h.write(
                         f"[anticx] Resume of session {resumed_sid} failed (exit={exit_code}); "
@@ -1636,50 +1925,40 @@ def run_worker(spec_path: Path) -> int:
                 info["fallback_from_session"] = resumed_sid
                 atomic_write_json(run_json_path, info)
 
-                update_active_takeovers_feed(
-                    {
-                        "id": run_id,
-                        "pid": os.getpid(),
-                        "worktree": str(root),
-                        "repo_name": root.name,
-                        "branch": branch,
-                        "from_agent": from_agent,
-                        "target": target,
-                        "model": selected_model,
-                        "mode": final_mode,
-                        "state": "fallback",
-                        "summary": f"{agent_display_name(from_agent)} → {agent_display_name(target)}（回退新会话续跑中）",
-                    }
+                push_live_feed(
+                    "fallback",
+                    final_mode,
+                    f"{agent_display_name(from_agent)} → {agent_display_name(target)}（回退新会话续跑中）",
                 )
 
-                with result_path.open("w", encoding="utf-8") as out_h, diagnostics_path.open("a", encoding="utf-8") as err_h:
-                    proc2 = subprocess.run(
-                        fresh_cmd,
-                        cwd=root,
-                        env=env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_h,
-                        stderr=err_h,
-                        check=False,
-                    )
-                exit_code = proc2.returncode
+                exit_code = run_monitored_command(
+                    fresh_cmd,
+                    cwd=root,
+                    env=env,
+                    stdout_path=result_path,
+                    stderr_path=diagnostics_path,
+                    stderr_mode="a",
+                    target=target,
+                    progress_log_path=progress_log_path,
+                    on_summary=lambda s: push_live_feed("fallback", final_mode, s),
+                )
             else:
                 shutil.move(str(resume_out), str(result_path))
                 with diagnostics_path.open("a", encoding="utf-8") as diag_h:
                     if err_txt:
                         diag_h.write(err_txt)
         else:
-            with result_path.open("w", encoding="utf-8") as out_h, diagnostics_path.open("a", encoding="utf-8") as err_h:
-                proc = subprocess.run(
-                    fresh_cmd,
-                    cwd=root,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=out_h,
-                    stderr=err_h,
-                    check=False,
-                )
-            exit_code = proc.returncode
+            exit_code = run_monitored_command(
+                fresh_cmd,
+                cwd=root,
+                env=env,
+                stdout_path=result_path,
+                stderr_path=diagnostics_path,
+                stderr_mode="a",
+                target=target,
+                progress_log_path=progress_log_path,
+                on_summary=lambda s: push_live_feed("running", final_mode, s),
+            )
 
         detected_sid = extract_run_session_id(target, run_dir) or (
             resumed_sid if final_mode == "resume" else None
@@ -1703,6 +1982,7 @@ def run_worker(spec_path: Path) -> int:
         info["completed_at"] = now
         info["duration_sec"] = duration_sec
         info["files_touched"] = touched_files
+        info["progress_log"] = str(progress_log_path)
         if detected_sid:
             info["session_id"] = detected_sid
         if end_head:
@@ -1745,6 +2025,12 @@ def run_worker(spec_path: Path) -> int:
 
         final_state = "completed" if exit_code == 0 else "failed"
         status_word = "已完成" if exit_code == 0 else f"异常退出 (exit {exit_code})"
+        touched_note = f"（改动 {len(touched_files)} 个文件）" if touched_files else ""
+        final_summary = f"{agent_display_name(from_agent)} → {agent_display_name(target)} {status_word}{touched_note}"
+        append_progress_line(
+            progress_log_path,
+            f"接力结束：state={final_state}, exit={exit_code}, 耗时={duration_sec}s, 改动文件={len(touched_files)}",
+        )
         update_active_takeovers_feed(
             {
                 "id": run_id,
@@ -1761,7 +2047,8 @@ def run_worker(spec_path: Path) -> int:
                 "completed_at": now,
                 "files_touched_count": len(touched_files),
                 "commits_count": len(commits_added),
-                "summary": f"{agent_display_name(from_agent)} → {agent_display_name(target)} {status_word}",
+                "log_path": str(progress_log_path),
+                "summary": final_summary,
             }
         )
 
@@ -1965,6 +2252,180 @@ def cmd_pack(argv: list[str]) -> int:
     return 0
 
 
+def resolve_watch_run_dir(run_id: str | None, worktree: Path | None, state_dir: Path) -> Path | None:
+    if run_id:
+        candidate = state_dir / run_id
+        if candidate.is_dir():
+            return candidate
+        return None
+
+    root: Path | None = None
+    try:
+        root = resolve_git_root(worktree)
+    except Exception:
+        root = None
+
+    feed_path = quota_meter_preferences_dir() / ACTIVE_TAKEOVERS_FILENAME
+    feed = read_json_file(feed_path)
+    items = feed.get("items") if isinstance(feed, dict) else []
+    if isinstance(items, list):
+        matching = [
+            item
+            for item in items
+            if isinstance(item, dict)
+            and item.get("id")
+            and (root is None or item.get("worktree") == str(root))
+        ]
+        matching.sort(
+            key=lambda x: (
+                1 if str(x.get("state") or "").lower() in {"running", "fallback"} else 0,
+                parse_iso_timestamp(x.get("updated_at")) or 0.0,
+            ),
+            reverse=True,
+        )
+        for item in matching:
+            candidate = state_dir / str(item["id"])
+            if candidate.is_dir():
+                return candidate
+
+    if root is not None:
+        ledger = load_session_ledger(root, state_dir)
+        last = ledger.get("last_handoff") if isinstance(ledger, dict) else None
+        if isinstance(last, dict) and last.get("run_dir"):
+            candidate = Path(str(last["run_dir"]))
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0) -> int:
+    run_json_path = run_dir / "run.json"
+    info = read_json_file(run_json_path) or {}
+    progress_log_path = Path(info.get("progress_log") or (run_dir / "progress.log"))
+    result_path = Path(info.get("result") or (run_dir / "result.jsonl"))
+    last_msg_path = Path(info.get("last_message") or (run_dir / "last_message.txt"))
+    target = str(info.get("target") or "codex")
+
+    progress_offset = 0
+    progress_buf = b""
+    fallback_lines_seen = 0
+
+    def flush_progress(final: bool = False) -> None:
+        nonlocal progress_offset, progress_buf, fallback_lines_seen
+        if progress_log_path.is_file():
+            try:
+                with progress_log_path.open("rb") as handle:
+                    handle.seek(progress_offset)
+                    chunk = handle.read()
+                    progress_offset = handle.tell()
+            except OSError:
+                chunk = b""
+            if chunk:
+                progress_buf += chunk
+                while b"\n" in progress_buf:
+                    raw_bytes, progress_buf = progress_buf.split(b"\n", 1)
+                    sys.stdout.write(raw_bytes.decode("utf-8", errors="replace") + "\n")
+                sys.stdout.flush()
+            if final and progress_buf:
+                tail = progress_buf.decode("utf-8", errors="replace")
+                sys.stdout.write(tail if tail.endswith("\n") else tail + "\n")
+                sys.stdout.flush()
+                progress_buf = b""
+            return
+
+        if target == "codex" and result_path.is_file():
+            try:
+                lines = result_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                return
+            for line in lines[fallback_lines_seen:]:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    log_line, _ = summarize_codex_event(ev)
+                    if log_line:
+                        print(log_line, flush=True)
+            fallback_lines_seen = len(lines)
+
+    try:
+        while True:
+            flush_progress(final=False)
+            latest_info = read_json_file(run_json_path) or info
+            pid = latest_info.get("pid")
+            completed_at = latest_info.get("completed_at")
+            if completed_at:
+                break
+            if isinstance(pid, int) and pid > 0 and not is_pid_alive(pid):
+                break
+            time.sleep(max(0.2, poll_interval))
+    except KeyboardInterrupt:
+        flush_progress(final=False)
+        print("\n[anticx] 已退出实时跟随，后台接力进程仍在继续运行。", flush=True)
+        return 130
+
+    time.sleep(0.3)
+    flush_progress(final=True)
+
+    latest_info = read_json_file(run_json_path) or info
+    completed_at = latest_info.get("completed_at")
+    exit_code = latest_info.get("exit_code")
+    touched = latest_info.get("files_touched") or []
+
+    if not completed_at and exit_code is None:
+        run_id = latest_info.get("id")
+        if isinstance(run_id, str) and run_id:
+            update_active_takeovers_feed(
+                {
+                    "id": run_id,
+                    "state": "interrupted",
+                    "completed_at": utc_now_iso(),
+                    "log_path": str(progress_log_path),
+                    "summary": "后台接力进程已异常中断",
+                }
+            )
+        print("=== 接力异常中断 (后台进程已退出) ===", flush=True)
+        return 1
+
+    print(
+        f"=== 接力结束 (exit={exit_code}, 改动文件={len(touched)}) ===",
+        flush=True,
+    )
+    if last_msg_path.is_file():
+        final_msg = redact_secrets(last_msg_path.read_text(encoding="utf-8", errors="replace").strip())
+        if final_msg:
+            print(final_msg, flush=True)
+    elif target == "agy" and result_path.is_file():
+        _, turns = parse_agy_result_json(result_path)
+        if turns:
+            final_msg = redact_secrets(turns[-1][1].strip())
+            if final_msg:
+                print(final_msg, flush=True)
+    return int(exit_code) if isinstance(exit_code, int) else 1
+
+
+def cmd_watch(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="takeover.py watch",
+        description="Stream live progress of an active or recent takeover until completion",
+    )
+    parser.add_argument("run_id", nargs="?", help="Optional takeover run ID (defaults to latest in worktree)")
+    parser.add_argument("--worktree", type=Path, help="Optional worktree path")
+    parser.add_argument("--poll-interval", type=float, default=1.0, help="Polling interval in seconds")
+    args = parser.parse_args(argv)
+
+    try:
+        state_dir = state_base_dir()
+    except RuntimeError as exc:
+        parser.exit(2, f"{exc}\n")
+
+    run_dir = resolve_watch_run_dir(args.run_id, args.worktree, state_dir)
+    if run_dir is None:
+        parser.exit(1, "未找到可跟踪的接力任务记录。\n")
+    return watch_takeover_run(run_dir, poll_interval=args.poll_interval)
+
+
 def run_takeover_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1985,6 +2446,11 @@ def run_takeover_cli(argv: list[str]) -> int:
     parser.add_argument("--source-session", help="Optional outgoing session ID to record for later resume.")
     parser.add_argument("--resume-session", help="Explicit target session ID to resume with delta handoff.")
     parser.add_argument("--no-resume", action="store_true", help="Force a fresh session instead of resuming.")
+    parser.add_argument(
+        "--follow",
+        action="store_true",
+        help="Stream live takeover progress to stdout until the target agent completes.",
+    )
     args = parser.parse_args(argv)
 
     if not is_auto_orchestration_enabled():
@@ -2058,6 +2524,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         run_dir.mkdir(mode=0o700)
         result = run_dir / ("result.jsonl" if args.target == "codex" else "result.json")
         diagnostics = run_dir / "stderr.log"
+        progress_log = run_dir / "progress.log"
         summary = run_dir / "last_message.txt"
 
         rel_handoff = handoff.relative_to(root).as_posix()
@@ -2109,6 +2576,7 @@ def run_takeover_cli(argv: list[str]) -> int:
 
         result.touch()
         diagnostics.touch()
+        progress_log.touch()
 
         worker_spec = {
             "run_id": run_id,
@@ -2123,6 +2591,7 @@ def run_takeover_cli(argv: list[str]) -> int:
             "target": args.target,
             "result": str(result),
             "diagnostics": str(diagnostics),
+            "progress_log": str(progress_log),
             "resume_session_id": resume_sid,
             "resume_cmd": resume_cmd,
             "fresh_cmd": fresh_cmd,
@@ -2167,6 +2636,7 @@ def run_takeover_cli(argv: list[str]) -> int:
             "model": selected_model,
             "result": str(result),
             "diagnostics": str(diagnostics),
+            "progress_log": str(progress_log),
         }
         if resume_sid:
             info["resume_session_id"] = resume_sid
@@ -2204,6 +2674,7 @@ def run_takeover_cli(argv: list[str]) -> int:
                 "state": "running",
                 "exit_code": None,
                 "completed_at": None,
+                "log_path": str(progress_log),
                 "summary": f"{agent_display_name(outgoing_agent)} → {agent_display_name(args.target)}（{mode_label}）",
             }
         )
@@ -2227,13 +2698,18 @@ def run_takeover_cli(argv: list[str]) -> int:
         t_sessions[args.target] = t_updated
         save_session_ledger(root, ledger, state)
 
-        print(json.dumps(info, ensure_ascii=False))
-        return 0
+        print(json.dumps(info, ensure_ascii=False), flush=True)
+
+    if args.follow:
+        return watch_takeover_run(run_dir)
+    return 0
 
 
 def main() -> None:
     if len(sys.argv) >= 3 and sys.argv[1] == "--_worker":
         sys.exit(run_worker(Path(sys.argv[2])))
+    if len(sys.argv) >= 2 and sys.argv[1] == "watch":
+        sys.exit(cmd_watch(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "checkpoint":
         sys.exit(cmd_checkpoint(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "transcript":
