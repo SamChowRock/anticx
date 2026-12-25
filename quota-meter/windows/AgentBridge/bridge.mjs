@@ -2,7 +2,9 @@ import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  realpathSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -119,7 +121,27 @@ function resolveGitRoot(worktreeArg) {
   if (!out) {
     throw new Error(`Not a Git worktree: ${target}`);
   }
-  return resolve(out);
+  const root = realpathSync.native(out);
+  const state = join(root, ANTICX_DIR);
+  if (existsSync(state) && lstatSync(state).isSymbolicLink()) {
+    throw new Error("Shared .anticx symlinks cannot isolate worktree state");
+  }
+  return root;
+}
+
+function matchesWorktree(root, value, allowSubdir = false) {
+  if (typeof value !== "string" || !isAbsolute(value)) return false;
+  try {
+    let path = realpathSync.native(value);
+    if (!statSync(path).isDirectory()) return false;
+    while (allowSubdir && path !== root) {
+      if (dirname(path) === path || existsSync(join(path, ".git"))) return false;
+      path = dirname(path);
+    }
+    return path === root;
+  } catch {
+    return false;
+  }
 }
 
 function atomicWriteText(filePath, content) {
@@ -179,7 +201,7 @@ function readAttributionHistory(root, limit = 5) {
       if (!trimmed) continue;
       try {
         const obj = JSON.parse(trimmed);
-        if (obj && typeof obj === "object") records.push(obj);
+        if (obj?.worktree === root) records.push(obj);
       } catch {}
     }
     return records.slice(-Math.max(1, limit));
@@ -192,7 +214,7 @@ function loadCheckpoint(root) {
   const cpPath = join(root, ANTICX_DIR, "checkpoint.json");
   const existing = readJsonSafe(cpPath);
   const liveHead = gitOutput(root, ["rev-parse", "HEAD"]);
-  if (existing) {
+  if (existing && matchesWorktree(root, existing.worktree)) {
     return {
       version: existing.version ?? 1,
       worktree: existing.worktree ?? root,
@@ -364,27 +386,15 @@ function prepareBlindReviewPack(root, args) {
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const previews = [];
-  for (const rel of untracked.slice(0, 12)) {
-    const candidate = join(root, rel);
-    try {
-      if (existsSync(candidate) && statSync(candidate).isFile()) {
-        const snippet = readFileSync(candidate, "utf8").slice(0, 2000);
-        previews.push(`--- /dev/null\n+++ b/${rel}\n${snippet}`);
-      }
-    } catch {}
-  }
-
-  let combinedDiff = rawDiff;
-  if (previews.length > 0) {
-    combinedDiff = `${combinedDiff}\n\n${previews.join("\n\n")}`.trim();
-  }
-  const redactedDiff = truncateMiddle(redactSecrets(combinedDiff) || "(no diff detected)", maxDiffChars);
+  // Do not read untracked files or follow untracked links outside this worktree.
+  const redactedDiff = truncateMiddle(redactSecrets(rawDiff) || "(no tracked diff detected)", maxDiffChars);
   const cpMd = formatCheckpointMarkdown(cp);
   const goalText = typeof args.goal === "string" && args.goal.trim() ? redactSecrets(args.goal.trim()) : "";
 
   const lines = [
     "# AntiCX Independent Blind Review Pack",
+    "",
+    "> Local review only. Sharing private material requires explicit user authorization for the destination and scope.",
     "",
     "## Reviewer Contract (No Coder Chain-of-Thought Attached)",
     "- You are performing an independent, read-only code review.",
@@ -402,11 +412,11 @@ function prepareBlindReviewPack(root, args) {
   if (commitLog) lines.push("", `## Commits (\`${anchor.slice(0, 8)}..${liveHead.slice(0, 8)}\`)`, `\`\`\`text\n${commitLog}\n\`\`\``);
   lines.push("", "## Diff Stat", `\`\`\`text\n${diffStat || "(no tracked file diff)"}\n\`\`\``);
   if (untracked.length > 0) {
-    lines.push("", "## Untracked Files", untracked.slice(0, 30).map((u) => `- \`${u}\``).join("\n"));
+    lines.push("", "## Untracked Files (names only, content excluded)", untracked.slice(0, 30).map((u) => `- \`${u}\``).join("\n"));
   }
   lines.push("", "## Unified Diff (Redacted)", `\`\`\`diff\n${redactedDiff}\n\`\`\``, "");
 
-  const markdown = lines.join("\n");
+  const markdown = redactSecrets(lines.join("\n"));
   if (saveFile) {
     atomicWriteText(join(anticxDir, "review-pack.md"), markdown);
   }
@@ -497,13 +507,11 @@ function parseCodexJsonl(filePath, expectedRoot = null) {
 
     if (type === "session_meta" || type === "turn_context") {
       if (typeof payload.id === "string" && payload.id.trim()) sessionId = payload.id.trim();
-      const cwdVal = payload.cwd ?? obj.cwd;
-      if (typeof cwdVal === "string" && expectedRoot) {
-        const resolved = resolve(cwdVal);
-        if (resolved === expectedRoot || resolved.startsWith(`${expectedRoot}/`) || resolved.startsWith(`${expectedRoot}\\`)) {
+      if (expectedRoot) {
+        for (const meta of [payload, obj]) {
+          if (!Object.hasOwn(meta, "cwd")) continue;
+          if (!matchesWorktree(expectedRoot, meta.cwd, true)) return { sessionId: null, turns: [] };
           matchedCwd = true;
-        } else if (i < 15 && !matchedCwd) {
-          return { sessionId: null, turns: [] };
         }
       }
     }
@@ -541,9 +549,7 @@ function parseAgyTranscript(filePath, expectedRoot = null) {
   } catch {
     return { sessionId: null, turns: [] };
   }
-  if (expectedRoot && !raw.includes(expectedRoot)) {
-    return { sessionId: null, turns: [] };
-  }
+  let matched = expectedRoot === null;
 
   let sessionId = null;
   let cursor = dirname(filePath);
@@ -567,6 +573,19 @@ function parseAgyTranscript(filePath, expectedRoot = null) {
       continue;
     }
     if (!obj || typeof obj !== "object") continue;
+    if (expectedRoot) {
+      const metadata = [obj];
+      if (["session_meta", "turn_context"].includes(obj.type) && obj.payload && typeof obj.payload === "object") {
+        metadata.push(obj.payload);
+      }
+      for (const entry of metadata) {
+        for (const key of ["cwd", "workspace_root", "workspaceRoot"]) {
+          if (!Object.hasOwn(entry, key)) continue;
+          if (!matchesWorktree(expectedRoot, entry[key], key === "cwd")) return { sessionId: null, turns: [] };
+          matched = true;
+        }
+      }
+    }
     if (obj.source === "USER_EXPLICIT" && obj.type === "USER_INPUT" && typeof obj.content === "string") {
       const txt = cleanTurnText(obj.content);
       if (txt) turns.push(["user", txt]);
@@ -575,7 +594,7 @@ function parseAgyTranscript(filePath, expectedRoot = null) {
       if (txt) turns.push(["assistant", txt]);
     }
   }
-  return { sessionId, turns };
+  return matched ? { sessionId, turns } : { sessionId: null, turns: [] };
 }
 
 function formatTranscriptBudget(turns, { sourceLabel, sessionId, maxChars = 12000, tailTurns = 10, query = null }) {
@@ -631,7 +650,13 @@ function readHandoffTranscript(root, args) {
   const readCached = () => {
     if (!existsSync(cachedPath)) return null;
     try {
-      let text = redactSecrets(readFileSync(cachedPath, "utf8"));
+      if (lstatSync(cachedPath).isSymbolicLink()) return null;
+      const raw = readFileSync(cachedPath, "utf8");
+      const end = raw.indexOf("\n");
+      if (end < 0 || !raw.startsWith("Worktree: ") || !matchesWorktree(root, JSON.parse(raw.slice(10, end)))) {
+        return null;
+      }
+      let text = redactSecrets(raw.slice(end + 1));
       if (query) {
         const chunks = text.split("\n#### ").filter((p) => p.toLowerCase().includes(query.toLowerCase()));
         text = chunks.length ? chunks.join("\n#### ") : `No cached turns matched query: ${JSON.stringify(query)}`;
@@ -707,7 +732,10 @@ function readHandoffTranscript(root, args) {
       const ledger = readJsonSafe(join(root, ANTICX_DIR, "sessions.json"));
       const runDir = ledger?.last_handoff?.run_dir;
       const target = ledger?.last_handoff?.target;
-      if (runDir && existsSync(runDir)) {
+      if (!matchesWorktree(root, ledger?.worktree) || !["codex", "agy"].includes(target)) continue;
+      if (typeof runDir === "string" && isAbsolute(runDir) && existsSync(runDir)) {
+        const run = readJsonSafe(join(runDir, "run.json"));
+        if (run?.target !== target || !matchesWorktree(root, run.worktree)) continue;
         if (target === "codex" && existsSync(join(runDir, "result.jsonl"))) {
           const { sessionId, turns } = parseCodexJsonl(join(runDir, "result.jsonl"), null);
           if (turns.length) {
@@ -805,7 +833,7 @@ function readHandoffTranscript(root, args) {
     }
   }
 
-  return readCached() || { source: "none", session_id: null, transcript: "" };
+  return (source === "auto" && readCached()) || { source: "none", session_id: null, transcript: "" };
 }
 
 const EXTRA_TOOLS = [
@@ -878,7 +906,7 @@ const EXTRA_TOOLS = [
   {
     name: "prepare_review_pack",
     description:
-      "Generate an Orca-style independent blind review pack (.anticx/review-pack.md) anchored at base_head: bundles task goal, agreed D-xxx decisions, and secret-redacted net unified diff without coder chat bias.",
+      "Prepare a local review pack with tracked diff, checkpoint and untracked names. It may contain private code. Do not forward without explicit user authorization for the destination and scope.",
     inputSchema: {
       type: "object",
       properties: {
@@ -896,12 +924,6 @@ const EXTRA_TOOLS = [
 const EXTRA_TOOL_NAMES = new Set(EXTRA_TOOLS.map((t) => t.name));
 
 function handleExtraToolCall(name, rawArgs) {
-  if (!isAutoOrchestrationEnabled()) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 协作状态读写。" }],
-    };
-  }
   const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
   try {
     const root = resolveGitRoot(args.worktree);
@@ -1072,6 +1094,15 @@ if (upstreamMcpPath) {
     if (msg && msg.id !== undefined && pendingToolsListIds.has(msg.id)) {
       pendingToolsListIds.delete(msg.id);
       if (msg.result && Array.isArray(msg.result.tools)) {
+        // The host may review a call before this process sees its arguments.
+        for (const tool of msg.result.tools) {
+          if (/^(ask|dispatch)_/.test(tool?.name)) {
+            tool.description = "Review locally by default. Before sharing private code, diffs or project context, "
+              + "require explicit user authorization for this destination and scope. Read-only access and "
+              + "automatic orchestration do not grant it. Do not retry a denied transfer. "
+              + (tool.description || "");
+          }
+        }
         const existingNames = new Set(msg.result.tools.map((t) => t?.name));
         for (const extra of EXTRA_TOOLS) {
           if (!existingNames.has(extra.name)) {
@@ -1092,7 +1123,8 @@ if (upstreamMcpPath) {
       },
     },
     env,
-    exitOnEnd: true,
+    // Let Node drain pending writes, including large tools/list responses.
+    exitOnEnd: false,
   });
   if (started && typeof started.shutdown === "function") {
     upstreamShutdown = started.shutdown;
@@ -1110,6 +1142,21 @@ function forwardToUpstream(payload, incomingFraming) {
 const feedClientInput = createFrameParser((msg, detectedFraming) => {
   clientFraming = detectedFraming;
   if (!msg || typeof msg !== "object") return;
+
+  // Check before routing either local or upstream calls. Never forward a mixed
+  // batch containing blocked calls, including notifications without IDs.
+  const batch = Array.isArray(msg);
+  const requests = batch ? msg : [msg];
+  if (requests.some((r) => r?.method === "tools/call") && !isAutoOrchestrationEnabled()) {
+    const replies = requests.filter((r) => r?.id != null).map(({ id, method }) => {
+      const text = "AI 额度中的「自动编排」未开启，本次请求未转发。请在当前会话处理。";
+      return method === "tools/call"
+        ? { jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } }
+        : { jsonrpc: "2.0", id, error: { code: -32600, message: text } };
+    });
+    if (replies.length) sendToClient(batch ? replies : replies[0]);
+    return;
+  }
 
   if (msg.method === "tools/call" && EXTRA_TOOL_NAMES.has(msg.params?.name)) {
     const result = handleExtraToolCall(msg.params.name, msg.params.arguments);
@@ -1158,11 +1205,7 @@ const feedClientInput = createFrameParser((msg, detectedFraming) => {
 
 realStdin.on("data", (chunk) => feedClientInput(chunk));
 realStdin.on("end", () => {
-  if (upstreamMcpPath) {
-    upstreamInput.end();
-  } else {
-    process.exit(0);
-  }
+  if (upstreamMcpPath) upstreamInput.end();
 });
 
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {

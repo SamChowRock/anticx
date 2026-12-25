@@ -40,7 +40,7 @@ internal sealed class Tray : ApplicationContext
     private DateTime lastTakeoverWriteUtc;
     private Icon? renderedIcon;
     private DateTimeOffset? checkedAt;
-    private DateTimeOffset? geminiRecordedAt;
+    private readonly GeminiQuotaCache geminiCache = new();
     private bool autoOrchestration;
     private string? orchestrationStatus;
     private bool busy;
@@ -74,7 +74,7 @@ internal sealed class Tray : ApplicationContext
         panel.ExitRequested += ExitThread;
         updates.Tick += async (_, _) => await RefreshAsync();
         updates.Start();
-        takeoverUpdates.Tick += (_, _) => PollTakeovers();
+        takeoverUpdates.Tick += (_, _) => { ExpireGemini(); PollTakeovers(); };
         takeoverUpdates.Start();
         Render();
         icon.Visible = true;
@@ -89,6 +89,7 @@ internal sealed class Tray : ApplicationContext
 
     private void ShowPanel()
     {
+        ExpireGemini();
         var workArea = Screen.FromPoint(Cursor.Position).WorkingArea;
         panel.Place(workArea);
         panel.Show();
@@ -113,9 +114,7 @@ internal sealed class Tray : ApplicationContext
             var codexData = await codex;
             var google = await agy;
             var geminiQuota = await gemini;
-            if (geminiQuota.Rows.Count > 0) geminiRecordedAt = DateTimeOffset.Now;
-            else if (geminiRecordedAt is { } last)
-                geminiQuota = entries[Provider.Gemini].Quota with { Status = $"上次读取于 {last:HH:mm}。请保留用量限制页面。" };
+            geminiQuota = geminiCache.Merge(geminiQuota, DateTimeOffset.Now);
             entries[Provider.Codex] = new(codexData.Quota, codexData.Models);
             entries[Provider.Gemini] = new(geminiQuota, google.Gemini);
             entries[Provider.Antigravity] = new(google.Quota, google.Antigravity);
@@ -171,10 +170,19 @@ internal sealed class Tray : ApplicationContext
         }
         else
         {
-            geminiRecordedAt = DateTimeOffset.Now;
-            entries[Provider.Gemini] = entry with { Quota = report with
-                { Status = $"从剪贴板读取于 {geminiRecordedAt:HH:mm}。" } };
+            var now = DateTimeOffset.Now;
+            entries[Provider.Gemini] = entry with { Quota = geminiCache.Merge(
+                report with { Status = $"从剪贴板读取于 {now:HH:mm}。" }, now) };
         }
+        Render();
+    }
+
+    private void ExpireGemini()
+    {
+        var now = DateTimeOffset.Now;
+        if (exiting || !geminiCache.Expire(now)) return;
+        var expired = QuotaReport.Unavailable("读数已过重置时间，请刷新 Gemini 用量页面。");
+        entries[Provider.Gemini] = entries[Provider.Gemini] with { Quota = geminiCache.Merge(expired, now) };
         Render();
     }
 

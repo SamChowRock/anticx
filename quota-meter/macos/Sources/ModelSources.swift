@@ -332,15 +332,20 @@ enum TakeoverMonitor {
 
     static func clearFinished(at url: URL? = nil, pidChecker: (Int) -> Bool = isProcessAlive) {
         let targetURL = url ?? feedURL
+        let lock = open(targetURL.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { return }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
         guard let rawData = try? Data(contentsOf: targetURL),
-              var feed = try? JSONDecoder().decode(Feed.self, from: rawData) else { return }
-        feed.items = (feed.items ?? []).filter { item in
-            let state = (item.state ?? "").lowercased()
+              var feed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+              let items = feed["items"] as? [[String: Any]] else { return }
+        feed["items"] = items.filter { item in
+            let state = (item["state"] as? String ?? "").lowercased()
             guard state == "running" || state == "fallback" else { return false }
-            if let pid = item.pid { return pidChecker(pid) }
+            if let pid = item["pid"] as? Int { return pidChecker(pid) }
             return false
         }
-        if let encoded = try? JSONEncoder().encode(feed) {
+        if let encoded = try? JSONSerialization.data(withJSONObject: feed) {
             try? encoded.write(to: targetURL, options: .atomic)
         }
     }

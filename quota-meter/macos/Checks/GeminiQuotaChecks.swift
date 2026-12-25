@@ -80,6 +80,13 @@ struct GeminiQuotaChecks {
         precondition(takeovers.count == 1)
         precondition(takeovers[0].summary == "修改文件：QuotaMeter.swift")
         precondition(takeovers[0].logPath == "/tmp/progress.log")
+        let lock = open(feedURL.path + ".lock", O_CREAT | O_RDWR, 0o600)
+        precondition(lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
+        TakeoverMonitor.clearFinished(at: feedURL, pidChecker: { _ in false })
+        precondition(TakeoverMonitor.read(at: feedURL, now: now, pidChecker: { _ in true }).count == 1)
+        close(lock)
+        TakeoverMonitor.clearFinished(at: feedURL, pidChecker: { _ in false })
+        precondition(TakeoverMonitor.read(at: feedURL, now: now).isEmpty)
 
         print("Gemini English and Chinese parsing, cache expiry and recovery, takeover feed, and provider order passed.")
     }

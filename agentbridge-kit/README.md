@@ -1,6 +1,6 @@
 # AgentBridge 工具包
 
-与 **「AI 额度」（AI Quota Meter）** 配套的 **Codex ↔ Antigravity** 对称协作规则、主协调技能与双向接力脚本单一真源（`install.sh` 与 `Install.ps1` 在安装时会自动将 `current/` 下的脚本同步至双端插件目录）。
+与 **「AI 额度」（AI Quota Meter）** 配套的 **Codex ↔ Antigravity** 对称协作规则、主协调技能与双向接力脚本单一真源。修改源脚本后，在仓库根目录运行 `python3 scripts/sync-distributed.py` 更新双端插件副本，由 CI 检查一致性。
 
 | 目录 / 文件 | 内容 |
 | --- | --- |

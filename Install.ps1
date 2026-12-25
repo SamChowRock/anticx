@@ -3,6 +3,9 @@
     [switch]$SkipAntigravity,
     [switch]$SkipCodex,
     [switch]$NoLaunch,
+    [switch]$NoShortcut,
+    [switch]$Rebuild,
+    [string]$PackagePath,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'AIQuotaMeter')
 )
 
@@ -11,73 +14,98 @@ $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Installed = @()
 $Skipped = @()
 
-# Sync canonical scripts into both plugin directories before installation
-$kitDir = Join-Path $RepoRoot 'agentbridge-kit\current'
-if (Test-Path -LiteralPath (Join-Path $kitDir 'takeover.py') -PathType Leaf) {
-    foreach ($pluginScripts in @(
-        (Join-Path $RepoRoot 'antigravity-plugin\anticx\skills\anticx\scripts'),
-        (Join-Path $RepoRoot 'codex-plugin\plugins\anticx\skills\anticx\scripts')
-    )) {
-        New-Item -ItemType Directory -Force -Path $pluginScripts | Out-Null
-        Copy-Item -LiteralPath (Join-Path $kitDir 'takeover.py') -Destination (Join-Path $pluginScripts 'takeover.py') -Force
-        Copy-Item -LiteralPath (Join-Path $kitDir 'check_quota_meter.py') -Destination (Join-Path $pluginScripts 'check_quota_meter.py') -Force
-        $winPs1 = Join-Path $RepoRoot 'quota-meter\windows\AgentBridge\Start-Antigravity.ps1'
-        if (Test-Path -LiteralPath $winPs1 -PathType Leaf) {
-            Copy-Item -LiteralPath $winPs1 -Destination (Join-Path $pluginScripts 'Start-Antigravity.ps1') -Force
-        }
-    }
+. (Join-Path $RepoRoot 'scripts/install-windows-lib.ps1')
+
+function Get-InstalledQuotaMeter([string]$Directory) {
+    $path = Join-Path $Directory 'AIQuotaMeter.exe'
+    Get-Process -Name AIQuotaMeter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $path }
 }
 
-# 1. Install AI Quota Meter Windows app
 if (-not $SkipApp) {
-    $zipPath = Join-Path $RepoRoot 'quota-meter\releases\AIQuotaMeter-win-x64.zip'
-    $exePath = Join-Path $InstallDir 'AIQuotaMeter.exe'
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+    if ($Rebuild) {
+        if ($PackagePath) { throw 'Choose either -Rebuild or -PackagePath.' }
+        & (Join-Path $RepoRoot 'quota-meter/windows/Publish.ps1') -Package
+    }
+    if (!$PackagePath) { $PackagePath = Join-Path $RepoRoot 'quota-meter/releases/AIQuotaMeter-win-x64.zip' }
+    if (Test-Path -LiteralPath $PackagePath -PathType Leaf) {
+        $parent = Split-Path -Parent $InstallDir
+        $null = New-Item -ItemType Directory -Path $parent -Force
+        $stage = Join-Path $parent ('.anticx-install-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $stage
+        $wasRunning = $false
+        try {
+            Expand-Archive -LiteralPath $PackagePath -DestinationPath $stage
+            if (!(Test-AnticxWindowsExecutable (Join-Path $stage 'AIQuotaMeter.exe'))) {
+                throw 'Installation package does not contain a valid Windows x64 or ARM64 executable.'
+            }
+            $wasRunning = [bool](Get-InstalledQuotaMeter $InstallDir)
+            Install-AnticxDirectory $stage $InstallDir -SkipIdentical -Prepare {
+                param($dir)
+                foreach ($proc in @(Get-InstalledQuotaMeter $dir)) {
+                    Stop-Process -InputObject $proc -ErrorAction Stop
+                    if (!$proc.WaitForExit(3000)) { throw 'AIQuotaMeter did not exit.' }
+                }
+            } -ValidateInstalled {
+                param($dir)
+                if (!$NoLaunch -and !(Get-InstalledQuotaMeter $dir)) {
+                    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+                        throw 'Use -NoLaunch when checking a Windows package on another OS.'
+                    }
+                    $proc = Start-Process -FilePath (Join-Path $dir 'AIQuotaMeter.exe') -WorkingDirectory $dir -PassThru
+                    if ($proc.WaitForExit(1000)) { throw "AIQuotaMeter exited during startup with code $($proc.ExitCode)." }
+                }
+            }
+        } catch {
+            if ($wasRunning -and !(Get-InstalledQuotaMeter $InstallDir)) {
+                try { Start-Process -FilePath (Join-Path $InstallDir 'AIQuotaMeter.exe') -WorkingDirectory $InstallDir }
+                catch { Write-Warning "Could not restart the previous version. $_" }
+            }
+            throw
+        } finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        }
 
-    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
-        Write-Host "==> Installing AI Quota Meter to $InstallDir..."
-        Stop-Process -Name 'AIQuotaMeter' -Force -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $InstallDir -Force
-
-        if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+        $exePath = Join-Path $InstallDir 'AIQuotaMeter.exe'
+        if (!$NoShortcut -and [Environment]::OSVersion.Platform -eq 'Win32NT') {
             try {
-                $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-                $shortcutPath = Join-Path $startMenu 'AI 额度.lnk'
+                $startMenu = [Environment]::GetFolderPath('Programs')
                 $shell = New-Object -ComObject WScript.Shell
-                $shortcut = $shell.CreateShortcut($shortcutPath)
+                $shortcut = $shell.CreateShortcut((Join-Path $startMenu 'AI 额度.lnk'))
                 $shortcut.TargetPath = $exePath
                 $shortcut.WorkingDirectory = $InstallDir
                 $shortcut.Save()
-            } catch {
-                Write-Warning "Could not create Start Menu shortcut: $_"
-            }
-
-            $Installed += "AI 额度桌面端 -> $exePath"
-            if (-not $NoLaunch) {
-                Start-Process -FilePath $exePath
-            }
-        } else {
-            Write-Warning "AIQuotaMeter.exe not found after extracting $zipPath."
-            $Skipped += 'AI 额度桌面端 (解压后未找到主程序)'
+            } catch { Write-Warning "Could not create Start Menu shortcut. $_" }
         }
+        $Installed += "AI 额度桌面端 -> $exePath"
+    } elseif ($PSBoundParameters.ContainsKey('PackagePath') -or $Rebuild) {
+        throw "Missing installation package $PackagePath"
     } else {
-        Write-Warning "Release archive not found at $zipPath. Run .\quota-meter\windows\Publish.ps1 to build from source."
+        Write-Warning "Release archive not found at $PackagePath. Use -Rebuild to package the current source."
         $Skipped += 'AI 额度桌面端 (未找到发行包)'
     }
 } else {
     $Skipped += 'AI 额度桌面端 (-SkipApp)'
 }
 
-# 2. Install Antigravity Plugin (anticx)
 if (-not $SkipAntigravity) {
-    $srcPlugin = Join-Path $RepoRoot 'antigravity-plugin\anticx'
-    $destPlugin = Join-Path $env:USERPROFILE '.gemini\config\plugins\anticx'
-    Write-Host "==> Installing Antigravity plugin (anticx) to $destPlugin..."
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destPlugin) | Out-Null
-    if (Test-Path -LiteralPath $destPlugin) {
-        Remove-Item -LiteralPath $destPlugin -Recurse -Force
+    $srcPlugin = Join-Path $RepoRoot 'antigravity-plugin/anticx'
+    $destPlugin = Join-Path $env:USERPROFILE '.gemini/config/plugins/anticx'
+    $parent = Split-Path -Parent $destPlugin
+    $null = New-Item -ItemType Directory -Force -Path $parent
+    $stage = Join-Path $parent ('.anticx-install-' + [guid]::NewGuid().ToString('N'))
+    try {
+        Copy-Item -LiteralPath $srcPlugin -Destination $stage -Recurse
+        Install-AnticxDirectory $stage $destPlugin -SkipIdentical -ValidateInstalled {
+            param($dir)
+            if (!(Test-Path -LiteralPath (Join-Path $dir 'plugin.json') -PathType Leaf)) {
+                throw 'Antigravity plugin manifest is missing.'
+            }
+        }
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     }
-    Copy-Item -LiteralPath $srcPlugin -Destination $destPlugin -Recurse -Force
     $Installed += "Antigravity Plugin (anticx) -> $destPlugin"
 } else {
     $Skipped += 'Antigravity Plugin (-SkipAntigravity)'
@@ -90,7 +118,9 @@ if (-not $SkipCodex) {
         $marketplaceRoot = Join-Path $RepoRoot 'codex-plugin'
         Write-Host "==> Installing Codex plugin (anticx) via $($codex.Source)..."
         & $codex.Source plugin marketplace add $marketplaceRoot
+        if ($LASTEXITCODE -ne 0) { throw 'Codex marketplace registration failed.' }
         & $codex.Source plugin add 'anticx@anticx-local'
+        if ($LASTEXITCODE -ne 0) { throw 'Codex plugin installation failed.' }
         $Installed += 'Codex Plugin (anticx) -> anticx@anticx-local'
     } else {
         Write-Warning 'Codex CLI not found in PATH; skipping Codex plugin install.'

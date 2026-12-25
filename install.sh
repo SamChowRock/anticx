@@ -43,58 +43,80 @@ done
 INSTALLED_ITEMS=()
 SKIPPED_ITEMS=()
 
-# Sync canonical scripts into both plugin directories before installation
-if [[ -f "${SCRIPT_DIR}/agentbridge-kit/current/takeover.py" ]]; then
-  for plugin_scripts in \
-    "${SCRIPT_DIR}/antigravity-plugin/anticx/skills/anticx/scripts" \
-    "${SCRIPT_DIR}/codex-plugin/plugins/anticx/skills/anticx/scripts"; do
-    mkdir -p "${plugin_scripts}"
-    cp "${SCRIPT_DIR}/agentbridge-kit/current/takeover.py" "${plugin_scripts}/takeover.py"
-    cp "${SCRIPT_DIR}/agentbridge-kit/current/check_quota_meter.py" "${plugin_scripts}/check_quota_meter.py"
-    if [[ -f "${SCRIPT_DIR}/quota-meter/windows/AgentBridge/Start-Antigravity.ps1" ]]; then
-      cp "${SCRIPT_DIR}/quota-meter/windows/AgentBridge/Start-Antigravity.ps1" "${plugin_scripts}/Start-Antigravity.ps1"
-    fi
+source "$SCRIPT_DIR/scripts/install-macos-lib.sh"
+
+quota_meter_pids() {
+  local app="$1" pid command_line
+  for pid in $(pgrep -x QuotaMeter || true); do
+    command_line=$(ps -p "$pid" -o command=) || continue
+    [[ "$command_line" == "$app/Contents/MacOS/QuotaMeter" ]] && print -r -- "$pid"
   done
-fi
+  return 0
+}
 
-# 1. Install AI Quota Meter desktop app (macOS)
-if [[ "${SKIP_APP}" -eq 0 ]]; then
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    if [[ "${REBUILD}" -eq 1 || ! -d "${BUILD_APP}" ]]; then
-      echo "==> Building ${APP_NAME} from source..."
-      zsh "${SCRIPT_DIR}/quota-meter/build.sh"
+stop_quota_meter() {
+  local app="$1" pid
+  for pid in $(quota_meter_pids "$app"); do
+    kill "$pid" 2>/dev/null || true
+  done
+  for _ in {1..30}; do
+    [[ -z "$(quota_meter_pids "$app")" ]] && return 0
+    sleep 0.1
+  done
+  print -u2 "AI 额度仍在运行，无法升级 $app"
+  return 1
+}
+
+launch_quota_meter() {
+  local app="$1"
+  [[ "$NO_LAUNCH" == 0 ]] || return 0
+  open -g "$app" || return 1
+  for _ in {1..30}; do
+    if [[ -n "$(quota_meter_pids "$app")" ]]; then
+      sleep 0.5
+      if [[ -n "$(quota_meter_pids "$app")" ]]; then
+        return 0
+      fi
+      break
     fi
+    sleep 0.1
+  done
+  stop_quota_meter "$app" || true
+  print -u2 "AI 额度启动失败 $app"
+  return 1
+}
 
-    if [[ -d "${BUILD_APP}" ]]; then
-      if [[ -w "/Applications" ]]; then
-        APP_DEST="/Applications/${APP_NAME}"
-      else
-        mkdir -p "${HOME}/Applications"
-        APP_DEST="${HOME}/Applications/${APP_NAME}"
-      fi
-      echo "==> Installing ${APP_NAME} to ${APP_DEST}..."
-      killall QuotaMeter >/dev/null 2>&1 || true
-      for _ in {1..20}; do
-        pgrep -x QuotaMeter >/dev/null 2>&1 || break
-        sleep 0.1
-      done
-      rm -rf "${APP_DEST}"
-      cp -R "${BUILD_APP}" "${APP_DEST}"
-      INSTALLED_ITEMS+=("AI 额度桌面端 -> ${APP_DEST}")
-
-      if [[ "${NO_LAUNCH}" -eq 0 ]]; then
-        open "${APP_DEST}" || true
-      fi
-    else
-      echo "Warning: ${BUILD_APP} not found; skipping desktop app install." >&2
-      SKIPPED_ITEMS+=("AI 额度桌面端 (未找到构建产物)")
+if [[ "$SKIP_APP" == 0 && "$(uname -s)" == Darwin ]]; then
+  if [[ "$REBUILD" == 1 ]]; then
+    zsh "$SCRIPT_DIR/quota-meter/build.sh"
+  else
+    zsh "$SCRIPT_DIR/quota-meter/build.sh" --if-needed
+  fi
+  APP_DEST="/Applications/$APP_NAME"
+  if [[ ! -d "$APP_DEST" && ( -d "$HOME/Applications/$APP_NAME" || ! -w /Applications ) ]]; then
+    APP_DEST="$HOME/Applications/$APP_NAME"
+  fi
+  if [[ -d "$APP_DEST" ]] && /usr/bin/diff -qr "$BUILD_APP" "$APP_DEST" >/dev/null; then
+    if [[ -z "$(quota_meter_pids "$APP_DEST")" ]]; then
+      launch_quota_meter "$APP_DEST"
     fi
   else
-    echo "==> Non-macOS platform detected; skipping macOS .app install (on Windows, run .\\Install.ps1)."
-    SKIPPED_ITEMS+=("AI 额度桌面端 (非 macOS 平台)")
+    mkdir -p "${APP_DEST:h}"
+    stage=$(mktemp -d "${APP_DEST:h}/.anticx-install.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    /usr/bin/ditto "$BUILD_APP" "$stage/$APP_NAME"
+    /usr/bin/codesign --verify --strict "$stage/$APP_NAME"
+    previous=$(quota_meter_pids "$APP_DEST")
+    if ! replace_anticx_directory "$stage/$APP_NAME" "$APP_DEST" launch_quota_meter stop_quota_meter; then
+      if [[ -n "$previous" && -d "$APP_DEST" ]]; then
+        open -g "$APP_DEST" || print -u2 "旧版本已恢复，需要重新打开。"
+      fi
+      exit 1
+    fi
   fi
+  INSTALLED_ITEMS+=("AI 额度桌面端 -> $APP_DEST")
 else
-  SKIPPED_ITEMS+=("AI 额度桌面端 (--skip-app)")
+  SKIPPED_ITEMS+=("AI 额度桌面端")
 fi
 
 # 2. Install Antigravity Plugin
@@ -103,7 +125,15 @@ if [[ "${SKIP_ANTIGRAVITY}" -eq 0 ]]; then
   zsh "${SCRIPT_DIR}/antigravity-plugin/install.sh"
   INSTALLED_ITEMS+=("Antigravity Plugin (anticx) -> ${HOME}/.gemini/config/plugins/anticx")
   if [[ -d "${HOME}/.agents/skills/agentbridge-coordinator" ]]; then
-    cp "${SCRIPT_DIR}/agentbridge-kit/current/SKILL.md" "${HOME}/.agents/skills/agentbridge-coordinator/SKILL.md"
+    coordinator="$HOME/.agents/skills/agentbridge-coordinator/SKILL.md"
+    if ! cmp -s "$SCRIPT_DIR/agentbridge-kit/current/SKILL.md" "$coordinator"; then
+      if [[ -f "$coordinator" ]]; then
+        cp -p "$coordinator" "$(mktemp "${coordinator}.backup.XXXXXXXX")"
+      fi
+      skill_stage=$(mktemp "${coordinator}.new.XXXXXXXX")
+      cp "$SCRIPT_DIR/agentbridge-kit/current/SKILL.md" "$skill_stage"
+      mv -- "$skill_stage" "$coordinator"
+    fi
     INSTALLED_ITEMS+=("Global Skill Sync -> ${HOME}/.agents/skills/agentbridge-coordinator/SKILL.md")
   fi
 else
@@ -116,8 +146,13 @@ if [[ "${SKIP_CODEX}" -eq 0 ]]; then
   if zsh "${SCRIPT_DIR}/codex-plugin/install.sh"; then
     INSTALLED_ITEMS+=("Codex Plugin (anticx) -> anticx@anticx-local")
   else
-    echo "Warning: Codex CLI not found or install failed; skipped Codex plugin." >&2
-    SKIPPED_ITEMS+=("Codex Plugin (未检测到 codex CLI)")
+    result=$?
+    if [[ "$result" == 3 ]]; then
+      SKIPPED_ITEMS+=("Codex Plugin (未检测到 codex CLI)")
+    else
+      print -u2 "Codex 插件安装失败 ($result)"
+      exit "$result"
+    fi
   fi
 else
   SKIPPED_ITEMS+=("Codex Plugin (--skip-codex)")

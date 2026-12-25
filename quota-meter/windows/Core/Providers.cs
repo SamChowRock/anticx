@@ -111,6 +111,10 @@ public sealed class Preferences
         try
         {
             if (!File.Exists(ActiveTakeoversPath)) return;
+            using var gate = new FileStream(ActiveTakeoversPath + ".lock", FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.ReadWrite);
+            // Match msvcrt.locking in the supervisor. Closing the handle releases the lock.
+            if (OperatingSystem.IsWindows()) gate.Lock(0, 1);
             using var doc = JsonDocument.Parse(File.ReadAllText(ActiveTakeoversPath));
             var checker = isPidAlive ?? IsProcessAlive;
             var activeRaw = doc.RootElement.Field("items").Items()

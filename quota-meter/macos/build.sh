@@ -3,8 +3,20 @@ set -eu
 
 cd -- "${0:A:h}"
 build_dir="${PWD:h}/build"
-app="$build_dir/AI 额度.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$build_dir/module-cache"
+source "${PWD:h:h}/scripts/install-macos-lib.sh"
+output="$build_dir/AI 额度.app"
+mkdir -p "$build_dir/module-cache"
+key=$(anticx_macos_build_key "$PWD")
+if [[ "${1:-}" == "--if-needed" ]] && anticx_macos_app_current "$output" "$key"; then
+    print -r -- "$output"
+    exit 0
+fi
+
+stage=$(mktemp -d "$build_dir/.anticx-build.XXXXXXXX")
+trap '/bin/rm -rf -- "$stage"' EXIT
+app="$stage/AI 额度.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+print -r -- "$key" > "$app/Contents/Resources/BuildInputs.sha256"
 /usr/bin/xcrun swiftc -O -parse-as-library \
     -target "$(/usr/bin/uname -m)-apple-macosx13.0" \
     -module-cache-path "$build_dir/module-cache" \
@@ -71,4 +83,9 @@ elif ! sign_with_local_identity; then
     /usr/bin/codesign --force --sign - "$app"
 fi
 /usr/bin/codesign --verify --strict "$app"
-print -r -- "$app"
+if [[ "$key" != "$(anticx_macos_build_key "$PWD")" ]]; then
+    print -u2 "Build inputs changed during compilation."
+    exit 1
+fi
+replace_anticx_directory "$app" "$output"
+print -r -- "$output"

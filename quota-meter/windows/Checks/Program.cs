@@ -39,6 +39,30 @@ Check(QuotaParsers.Gemini("当前用量 已使用 100％ 明天重置 每周限�
     "Gemini simplified Chinese and full-width percent");
 Check(QuotaParsers.Gemini("Current usage Loading Weekly limit Loading").Lowest is null, "Unavailable Gemini windows");
 
+var captured = new DateTimeOffset(2026, 12, 24, 20, 0, 0, TimeSpan.FromHours(8));
+var missing = QuotaReport.Unavailable("offline");
+var cache = new GeminiQuotaCache();
+Check(cache.Merge(gemini, captured).Rows.Count == 2, "Gemini captures both windows");
+Check(cache.Merge(missing, captured.AddMinutes(110)).Rows.Count == 2, "Gemini fallback before reset");
+Check(cache.Merge(missing, captured.AddMinutes(111)).Rows.Single().Window == "每周", "5h expires at reset");
+Check(cache.Merge(QuotaParsers.Gemini("Current usage 20% used"), captured.AddHours(2)).Rows.Count == 2,
+    "Partial read retains only unexpired missing windows");
+Check(cache.Merge(missing, captured.AddHours(7)).Rows.Single().Remaining == 83, "No reset: five-hour cap");
+Check(cache.Merge(missing, captured.AddDays(4).AddHours(12).AddMinutes(51)).Rows.Count == 0, "Weekly reset");
+cache.Merge(QuotaParsers.Gemini("Weekly limit 90% used"), captured);
+cache.Merge(QuotaParsers.Gemini("Current usage 10% used"), captured.AddDays(6));
+Check(cache.Merge(missing, captured.AddDays(7)).Rows.Count == 0, "Partial reads never extend weekly TTL");
+cache.Merge(QuotaParsers.Gemini("当前用量 已使用 15% 今天 下午 9:15 重置"), captured);
+Check(cache.Merge(missing, captured.AddMinutes(75)).Rows.Count == 0, "Chinese reset time");
+cache.Merge(QuotaParsers.Gemini("Current usage 95% used Resets at 10:30 PM"), captured);
+Check(cache.Merge(missing, captured.AddMinutes(149)).Rows.Count == 1 && cache.Expire(captured.AddMinutes(150)),
+    "Timer expiry without a refresh");
+Check(cache.Merge(new QuotaReport([new("5 小时", 1, Reset: captured)]), captured).Rows.Count == 0,
+    "Already reset data is discarded");
+cache.Merge(QuotaParsers.Gemini("Weekly limit 1% used Resets Jan 2 at 01:00"), captured.AddDays(6));
+Check(cache.Merge(missing, captured.AddDays(8)).Rows.Count == 1
+    && cache.Merge(missing, captured.AddDays(8).AddHours(5)).Rows.Count == 0, "Weekly year boundary");
+
 var models = """
     Fetching available models...
     gemini-4-neon-low	Gemini 4 Neon (Low)

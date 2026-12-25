@@ -18,7 +18,7 @@ resolve_codex() {
     return 0
   fi
   echo "Error: codex CLI not found. Set CODEX_BIN or install Codex CLI first." >&2
-  return 1
+  return 3
 }
 
 CODEX="$(resolve_codex)"

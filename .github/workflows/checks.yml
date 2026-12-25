@@ -1,0 +1,64 @@
+name: AntiCX checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check distributed scripts and run offline regression tests
+        run: |
+          python scripts/sync-distributed.py --check
+          node --check quota-meter/macos/AgentBridge/bridge.mjs
+          node --check quota-meter/windows/AgentBridge/bridge.mjs
+          python -m unittest discover -s agentbridge-kit/tests -v
+      - name: Run macOS checks and verify signed build reuse
+        if: runner.os == 'macOS'
+        shell: zsh {0}
+        env:
+          QUOTA_METER_SIGN_IDENTITY: '-'
+        run: |
+          set -euo pipefail
+          cd quota-meter/macos
+          xcrun swiftc -parse-as-library -module-cache-path "$RUNNER_TEMP/anticx-module-cache" \
+            Sources/{Command,GeminiQuota,GeminiQuotaCache,ModelSources,QuotaSources}.swift \
+            Checks/GeminiQuotaChecks.swift -o "$RUNNER_TEMP/anticx-swift-checks"
+          "$RUNNER_TEMP/anticx-swift-checks"
+          zsh build.sh --if-needed
+          app="../build/AI 额度.app"
+          before=$(stat -f '%i:%m' "$app/Contents/MacOS/QuotaMeter")
+          zsh build.sh --if-needed
+          [[ "$before" == "$(stat -f '%i:%m' "$app/Contents/MacOS/QuotaMeter")" ]]
+          codesign --verify --strict "$app"
+      - uses: actions/setup-dotnet@v4
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run Windows self-checks and install a freshly built package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet run --project quota-meter/windows/Checks -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./Install.ps1 -Rebuild -SkipAntigravity -SkipCodex -NoLaunch -NoShortcut -InstallDir "$env:RUNNER_TEMP/AI 额度"
+          if (!(Test-Path "$env:RUNNER_TEMP/AI 额度/AIQuotaMeter.exe")) { throw 'Application not installed' }

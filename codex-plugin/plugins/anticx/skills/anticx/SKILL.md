@@ -15,6 +15,15 @@ description: AntiCX coordinator for Codex and Antigravity using models and quota
 - **仅当内容为 `on`（或 `true` / `1`）时**，才启用本技能的自动编排流程。
 - **开关为 `off`、文件不存在或为空时（默认关闭）**：**立即停止执行本技能，直接无视其他 Agent**——不要查询其他 Agent 的额度，不要调用 AgentBridge MCP（`ask_agy`、`ask_codex`、`dispatch_*`、`check_quota`、`get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack`）、`takeover.py`、`Start-Antigravity.ps1` 或其他 Agent 的无头 CLI，所有任务仅在当前主 Agent 内独立完成。
 
+## 派发前先核对接收方和数据范围
+
+以下规则优先于后面的模型选择、盲审、浏览器验收和低额度接力步骤。在构造 `ask_*`、`dispatch_*` 参数或启动外部 CLI **之前**完成判断。宿主可能在请求到达桥接层之前就审核参数。
+
+1. **默认在当前会话评审项目代码。** 自动编排、模型有额度、只读权限、脱敏和普通的“帮我审查”请求均不代表用户同意向其他服务提供私有材料。来源或可见性不清楚时，按私有材料处理。
+2. **按用户已授权的目的、接收方和范围执行。** 检查请求正文、附件、工作目录访问、会话恢复和工具权限。私有源码、diff、盲审包、内部路径、日志、对话、截图或可读取这些材料的工作区访问都需要相应授权。已有明确授权时无需重复询问。只授权某个文件的 diff 时，不得附带整个盲审包或开放仓库。无法限制范围时留在当前会话。
+3. **缺少授权时不派发私有材料。** 可以独立完成的评审直接在当前会话完成，不为可选复核打断用户。与项目无关的通用问题仅在能隔离项目及会话访问时才可按协作规则派发。用户要求外部审查或接力确实需要项目数据时，先说明接收方、具体文件或访问范围、用途及风险，取得明确授权后再继续。等待期间继续独立工作。
+4. **审批拒绝后停止该次外发。** 不改走 CLI、换模型、拆包、改写后重试或让对端自行读取同一材料。继续本地可完成部分，如实说明被拒绝的动作和未执行的复核。保留宿主审批机制，不将授权写进项目规则或复用于其他任务。
+
 ## 环境自检与「AI 额度」安装引导
 
 当用户主动要求**检查 AntiCX / AI 额度状态**、**配置协作环境**，或**已开启自动编排 / 明确要求使用跨 Agent 协作但本机缺少「AI 额度」配置**时，运行内置自检脚本：
@@ -55,7 +64,7 @@ python3 <skill_dir>/scripts/check_quota_meter.py
 - **Antigravity 执行 / 接力模型**：
   - 当前已在 Antigravity 会话内工作时，直接使用当前会话模型。
   - 从 Codex 发起 Antigravity 调用或接力时，读取 `AI Quota Meter/antigravity-model`（已包含档位后缀），用 `agy models` 与额度查询确认可用后执行。
-- **当「AI 额度」设为「按协作规则」（对应模型文件为空）时**：不要跳过协作，也不要写死固定型号；先运行 `agy models` 与 `agy usage --json`，从当前账号实际可用且有剩余额度的独立模型（排除 `orchestrator`）中动态选择（Gemini 角色选 `gemini-*` 模型，Antigravity 角色选可用执行模型），或不传 `--model` 使用 CLI 当前默认模型。若所选具体模型不可用或零额度，跳过该跨工具调用并留在当前主 Agent 继续，同时说明原因。
+- **当「AI 额度」设为「按协作规则」（对应模型文件为空）时**：在符合上述派发条件时动态选择模型，不写死固定型号；先运行 `agy models` 与 `agy usage --json`，从当前账号实际可用且有剩余额度的独立模型（排除 `orchestrator`）中动态选择（Gemini 角色选 `gemini-*` 模型，Antigravity 角色选可用执行模型），或不传 `--model` 使用 CLI 当前默认模型。若所选具体模型不可用或零额度，跳过该跨工具调用并留在当前主 Agent 继续，同时说明原因。
 
 ## 免污染上下文共享（`.anticx/` 与 Checkpoint 账本）
 
@@ -64,7 +73,7 @@ python3 <skill_dir>/scripts/check_quota_meter.py
 - **Checkpoint 共识账本（`.anticx/checkpoint.json`）**：维护一行式当前进展 `status`、自动编号决策清单（`D-001`、`D-002`…）、当前阻塞项 `blockers` 与验证命令 `verify_commands`。
   - 已挂载 `bridge.mjs` MCP 时，直接调用 `update_checkpoint` / `get_checkpoint`；
   - 未挂载 MCP 时，使用 `python3 <skill_dir>/scripts/takeover.py checkpoint update --status "..." --decision "..." --by codex|agy` 与 `python3 <skill_dir>/scripts/takeover.py checkpoint get`。
-- **按需对话回溯与自动脱敏（`read_handoff_transcript`）**：接管方首轮只读精简版交接记录与 `.anticx/context-pack.md`；仅当历史报错或上下文细节不明时，才调用 MCP `read_handoff_transcript`（或 `python3 <skill_dir>/scripts/takeover.py transcript --query "<关键词>"`）按字符预算拉取上一任对话切片。所有跨端提取的对话、测试日志与盲审 diff 均自动进行 API Key / Token / 私钥脱敏（`[REDACTED]`）。
+- **按需对话回溯与自动脱敏（`read_handoff_transcript`）**：接管方首轮只读精简版交接记录与 `.anticx/context-pack.md`；仅使用能核实工作区归属的会话与缓存，缺少来源时不得从原始日志按路径文字猜测。仅当历史报错或上下文细节不明时，才调用 MCP `read_handoff_transcript`（或 `python3 <skill_dir>/scripts/takeover.py transcript --query "<关键词>"`）按字符预算拉取上一任对话切片。所有跨端提取的对话、测试日志与盲审 diff 均自动进行 API Key / Token / 私钥脱敏（`[REDACTED]`）。
 - **AI 改动归属账本（`.anticx/history.jsonl`）**：每次接力启动与完成时自动记录交接方向、所用模型、执行模式（`fresh` / `resume` / `fresh_fallback`）、`start_head..end_head` 提交跨度与触达文件清单，可通过 `python3 <skill_dir>/scripts/takeover.py history`（或 `get_checkpoint` 中的 `recent_attribution`）快速定位各阶段归属。
 
 ## 检查额度并决定写入方
@@ -77,13 +86,14 @@ python3 <skill_dir>/scripts/check_quota_meter.py
 
 决策规则：
 - **当前主 Agent 适用窗口剩余 > 10%**（且无低额度警告）：继续由当前主 Agent 写入，按需执行下方的只读协作与页面验收。
-- **当前主 Agent 任一适用窗口剩余 ≤ 10%**，且另一端主 Agent（Codex ↔ Antigravity）经核对仍有可用额度：在下一阶段或大范围改动开始前保存进度并移交写入权。
+- **当前主 Agent 任一适用窗口剩余 ≤ 10%**，且另一端主 Agent（Codex ↔ Antigravity）有可用额度、接力所需的项目访问已获授权：在下一阶段或大范围改动开始前保存进度并移交写入权。
 - **两端均临界或另一端不可用**：先更新 `.anticx/checkpoint.json` 与 `.anticx/handoff.md`，在当前剩余额度内完成可验证收尾工作，留待额度刷新后续跑。
 
 ## 只读协作与浏览器验收
 
 - **需求梳理与独立复核（不改变写入方，保持盲审防偏误）**：
-  - 只读审查者**只接收 `git diff`、任务目标与 `get_checkpoint` 共识约束**，不要把编码方的完整推理过程或冗长会话直接塞给审查者，避免顺着原思路产生确认偏误。发起交叉代码审查前，优先调用 MCP `prepare_review_pack`（或 `python3 <skill_dir>/scripts/takeover.py review-pack --goal "..."`）生成锚定任务初始 `base_head` 的脱敏结构化盲审包（`.anticx/review-pack.md`），要求审查模型按 `[P0]/[P1]/[P2]` + `file:line` 一次性返回问题清单。
+  - **本地盲审包**：可用 MCP `prepare_review_pack` 或 `python3 <skill_dir>/scripts/takeover.py review-pack --goal "..."` 辅助当前会话检查。包内可能含源码、路径、提交记录和共识账本，生成文件不授予外发权限。
+  - **已获授权的独立复核**：只提供授权范围内必要的差异、目标和约束。禁止附加完整对话或推理过程。要求按 `[P0]/[P1]/[P2]` 与 `file:line` 返回问题，限制为只读并关闭子委派。
   - **Codex 为主 Agent**：需求含糊或需方案复核时，优先通过 AgentBridge MCP `ask_agy`（长任务用 `dispatch_agy` + `wait_run` / `check_run`）传入选定的 Gemini 模型、`permissions: read-only`、`subdelegation: false` 及任务摘要；未挂载 MCP 时可用无头命令 `agy -p "<摘要>" --mode plan --disable-slash-commands --model <gemini-model> --output-format json`。
   - **Antigravity 为主 Agent**：常规需求分析直接在当前会话完成；需要独立第二意见或交叉代码审查时，可通过 MCP `ask_codex` / `dispatch_codex` 或无头命令 `codex exec --sandbox read-only "<审查要求>"` 调用 Codex（自动沿用「AI 额度」的 Codex 模型配置），也可按 `gemini-model` 只读调用不同的 Gemini 模型。
 - **浏览器交互验收**：
@@ -95,10 +105,11 @@ python3 <skill_dir>/scripts/check_quota_meter.py
 
 1. **停写并记录关键状态**：结束当前阶段代码修改，更新 `.anticx/checkpoint.json`（`update_checkpoint`）与 `.anticx/handoff.md`（亦兼容自定义路径 `path/to/handoff.md`），写清验收条件、复现命令和未决事项（可将最近一次失败测试输出存入 `.anticx/last-test.log` 或通过 `--test-output` 传入）。即使因突发限额未能手写 `handoff.md`，`takeover.py` 也会自动采集 Git 实时快照并按预算截取本地原生会话日志合成兜底交接包 `.anticx/context-pack.md`。
 2. **复杂问题先只读梳理（按需）**：若跨模块行为未理清或复杂根因存疑，在进入代码写入前，可先用仍有额度的只读模型梳理调用链、根因证据、建议修改边界和验证步骤并写入交接记录。
-3. **启动另一端独立接管并实时跟随进展（支持切回时的 Session Delta 续跑）**：
+3. **核对接力授权后启动另一端独立接管并实时跟随进展（支持切回时的 Session Delta 续跑）**：
    - **Codex → Antigravity**：确认 `agy` 已登录且 `antigravity-model`（或「按协作规则」选出的模型组）有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py --target agy --follow`（或显式传入 `[path/to/handoff.md]`；Windows 亦可用 `<skill_dir>/scripts/Start-Antigravity.ps1`）。
    - **Antigravity → Codex**：确认 Codex CLI 可用且有额度后，在任务 worktree 调用内置脚本 `python3 <skill_dir>/scripts/takeover.py --target codex --follow`（底层以 `codex exec --approve-for-me` 独立运行，该参数已启用 `workspace-write` 沙箱，自动沿用「AI 额度」写入的 Codex 默认模型与档位）。
    - **实时可见（禁止静默盲等）**：加上 `--follow`（或在启动后立即运行 `python3 <skill_dir>/scripts/takeover.py watch [run_id]`）会在当前 Agent 终端流式输出接管方的实时步骤（消息摘要、修改文件、执行命令），同时后台把最新一步实时写入「AI 额度」面板的「后台接力」卡片与 `progress.log`；接管结束后自动唤醒主 Agent 汇总改动与验证结果。
-   - **切回原 Agent 的增量续跑**：`takeover.py` 按 worktree 自动维护双端 `session_id` 与交接 `HEAD`；当从对端切回原 Agent 时，优先通过 `codex exec ... resume <id>` / `agy --resume <id>` 恢复原会话并仅注入期间 Git Delta 与 Checkpoint 变更，若原会话上下文已满或不可恢复则自动回退到新会话 + 完整交接包（需要强制全新会话时可传 `--no-resume`）。
+   - **执行时限**：默认 1200 秒，可通过 `--timeout 秒数` 调整。续跑与允许的单次回退共用时限。若显示超时或退出码 124，先核对已执行操作和剩余改动，不要自动重跑。改动归属表示接力前后的净变化，不能证明每个文件的作者。
+   - **切回原 Agent 的增量续跑**：`takeover.py` 按 worktree 自动维护双端 `session_id` 与交接 `HEAD`；当从对端切回原 Agent 时，优先通过 `codex exec ... resume <id>` / `agy --resume <id>` 恢复原会话并仅注入期间 Git Delta 与 Checkpoint 变更，只有明确的恢复错误、工作区校验一致且无执行迹象时，脚本才自动回退一次。续跑失败并停止时，先核对改动和命令记录，不要自行用 `--no-resume` 重跑。
    - **沙箱受限兜底**：若当前宿主沙箱禁止拉起外部脱离进程，运行 `python3 <skill_dir>/scripts/takeover.py pack --target <agy|codex>` 生成完整 `.anticx/handoff.md` 与 `.anticx/context-pack.md` 后，明确告知用户切到另一端继续。
 4. **单写互斥与接续**：接管进程运行期间，移交方暂停对该 worktree 的一切代码写入，仅通过 `--follow` / `watch` 只读跟随进展；确认接管进程结束后，先核对实际 Git 状态、`.anticx/checkpoint.json` 与交接记录再汇报或接续。

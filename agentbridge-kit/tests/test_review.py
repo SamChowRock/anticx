@@ -1,0 +1,125 @@
+"""Offline checks for the CLI and both shipped MCP entry points."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+CLI = ROOT / "agentbridge-kit/current/takeover.py"
+BRIDGES = [ROOT / f"quota-meter/{os_name}/AgentBridge/bridge.mjs" for os_name in ("macos", "windows")]
+
+
+def call(name, request_id=1):
+    return {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+            "params": {"name": name, "arguments": {}}}
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.repo = base / "project"
+        self.repo.mkdir()
+        self.toggle = base / "auto-orchestration"
+        # A local stand-in for the optional external provider. Never spawn an agent.
+        upstream = base / "upstream.mjs"
+        upstream.write_text(r"""
+import { createInterface } from 'node:readline';
+export function serve({input, output}) {
+  createInterface({input}).on('line', line => {
+    const request = JSON.parse(line);
+    const reply = ({id}) => ({jsonrpc:"2.0", id, result:{forwarded:true}});
+    const response = Array.isArray(request) ? request.map(reply) : reply(request);
+    output.write(JSON.stringify(response) + "\n");
+  });
+}
+""", encoding="utf8")
+        self.env = dict(os.environ, ANTICX_PREFERENCES_DIR=str(base), AGENTBRIDGE_MCP_JS=str(upstream),
+                        PYTHONIOENCODING="utf-8")
+
+    def command(self, *args, data=None):
+        return subprocess.run(args, cwd=self.repo, input=data, capture_output=True, check=True,
+                              env=self.env, encoding="utf8", timeout=15).stdout
+
+    def rpc(self, bridge, request):
+        return json.loads(self.command("node", bridge, data=json.dumps(request) + "\n"))
+
+    def test_disabled_bridge_blocks_upstream_including_batches(self):
+        for bridge in BRIDGES:
+            for toggle in (None, "off", "invalid"):
+                if toggle is None:
+                    self.toggle.unlink(missing_ok=True)
+                else:
+                    self.toggle.write_text(toggle)
+                for request in (call("dispatch_agy"), [call("ask_codex"), call("check_quota", 2)]):
+                    with self.subTest(bridge=bridge, toggle=toggle, request=request):
+                        response = self.rpc(bridge, request)
+                        replies = response if isinstance(response, list) else [response]
+                        self.assertEqual([r["id"] for r in replies], [1, 2] if isinstance(request, list) else [1])
+                        for r in replies:
+                            self.assertTrue(r["result"].get("isError"), r)
+                            self.assertNotIn("forwarded", r["result"])
+
+    def test_enabled_quota_request_still_reaches_upstream(self):
+        self.toggle.write_text("on")
+        for bridge in BRIDGES:
+            self.assertTrue(self.rpc(bridge, call("check_quota"))["result"]["forwarded"])
+
+    def test_standalone_bridge_flushes_large_review_on_eof(self):
+        self.toggle.write_text("on")
+        self.command("git", "init", "-q")
+        (self.repo / "large.txt").write_text("one line of changes\n" * 3800)
+        self.command("git", "add", "large.txt")
+        self.command("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "-qm", "seed")
+        (self.repo / "large.txt").write_text("replacement\n")
+        standalone = self.repo.parent / "standalone.mjs"
+        shutil.copyfile(BRIDGES[0], standalone)
+        self.env.pop("AGENTBRIDGE_MCP_JS")
+        request = call("prepare_review_pack")
+        request["params"]["arguments"]["max_diff_chars"] = 80000
+        response = self.rpc(standalone, request)
+        self.assertIn("+replacement", response["result"]["content"][0]["text"])
+
+    @unittest.skipUnless(os.name == "posix", "local executable fixture uses sh")
+    def test_worker_receives_environment_without_saving_it(self):
+        self.toggle.write_text("on")
+        self.command("git", "init", "-q")
+        base = self.repo.parent
+        fake = base / "dummy"
+        fake.write_text('#!/bin/sh\ntest "$LOCAL_MARKER" = "FixtureOnly123"\n')
+        fake.chmod(0o700)
+        self.env.update(CODEX_BIN=str(fake), HOME=str(base), ANTICX_STATE_DIR=str(base / "runs"),
+                        ANTIGRAVITY_BRAIN_DIR=str(base / "brain"), CODEX_HOME=str(base / "codex"),
+                        LOCAL_MARKER="FixtureOnly123")
+        result = self.command(sys.executable, CLI, "--target", "codex", "--follow", "--no-resume")
+        info = json.loads(result.splitlines()[0])
+        spec = Path(info["result"]).parent / "worker_spec.json"
+        self.assertFalse("FixtureOnly123" in spec.read_text(encoding="utf8"), "worker persisted a private variable")
+
+    def test_review_does_not_copy_untracked_content_or_checkpoint_secrets(self):
+        self.toggle.write_text("on")
+        self.command("git", "init", "-q")
+        tracked = self.repo / "sample.txt"
+        tracked.write_text("old\n")
+        self.command("git", "add", "sample.txt")
+        self.command("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "-qm", "seed")
+        tracked.write_text("reviewable change\n")
+        (self.repo / "draft.txt").write_text("UNTRACKED_PRIVATE_NOTE")
+        self.command(sys.executable, CLI, "checkpoint", "update", "--status", "TOKEN=CheckpointMarker123")
+        for source in [CLI, *BRIDGES]:
+            with self.subTest(source=source):
+                if source == CLI:
+                    pack = self.command(sys.executable, CLI, "review-pack")
+                else:
+                    pack = self.rpc(source, call("prepare_review_pack"))["result"]["content"][0]["text"]
+                self.assertEqual(pack.strip(), (self.repo / ".anticx/review-pack.md").read_text(encoding="utf8").strip())
+                self.assertIn("+reviewable change", pack)
+                self.assertNotIn("UNTRACKED_PRIVATE_NOTE", pack)
+                self.assertNotIn("CheckpointMarker123", pack)

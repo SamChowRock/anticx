@@ -10,6 +10,8 @@
 | Gemini | 在 Gemini 桌面版或 Chrome、Edge 中打开已登录的「用量限制」页面。工具尝试通过 Windows UI Automation 自动读取页面；若客户端未暴露可读文本，复制含 5 小时和每周读数的内容后点击「读取剪贴板」。 |
 | Antigravity | 安装 Windows 版 Antigravity CLI，运行 `agy login` 后刷新。工具通过 `agy usage --json` 读取各模型组的剩余量和重置时间。 |
 
+Gemini 页面和剪贴板读数按窗口独立缓存。读数到重置时间即失效，无法识别重置时间时最多保留 5 小时或 7 天。部分刷新不会延长另一窗口的有效期。托盘每 3 秒及打开面板时检查过期状态。
+
 ## 自动编排开关与后台接力监控
 
 - **自动编排开关**：位于托盘面板顶部（及右键菜单），状态保存在 `%LOCALAPPDATA%\AI Quota Meter\auto-orchestration`（`on`/`off`，默认关闭）。仅开启时才允许 AntiCX 技能、`takeover.py`、`Start-Antigravity.ps1` 与 `bridge.mjs` 执行跨 Agent 协作与接力。
@@ -27,11 +29,11 @@
 
 ## 从源码构建与自检
 
-在 Windows 安装 .NET 10 SDK。从本目录运行 `Checks` 验证解析器、偏好开关与后台接力死进程收敛逻辑，再运行 `Publish.ps1` 生成 x64 自包含程序（输出到 `..\build\windows\win-x64`，ARM64 可加 `-Runtime win-arm64`）：
+在 Windows 安装 .NET 10 SDK。从本目录运行 `Checks` 验证解析器、偏好开关与后台接力死进程收敛逻辑，再运行 `Publish.ps1` 生成 x64 自包含程序（输出到 `..\build\windows\win-x64`，ARM64 可加 `-Runtime win-arm64`）。`-Package` 同时写出安装 ZIP。也可在仓库根目录运行 `.\Install.ps1 -Rebuild` 直接生成并安装当前源码。
 
 ```powershell
 dotnet run --project .\Checks\Quota.Checks.csproj
-.\Publish.ps1
+.\Publish.ps1 -Package
 ```
 
 - [Windows 系统托盘](https://learn.microsoft.com/en-us/dotnet/desktop/winforms/controls/notifyicon-component-overview-windows-forms)

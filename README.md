@@ -10,7 +10,7 @@
 - **Codex ↔ Antigravity 双主控对称协作**：自动识别当前所在的本地编程 Agent（**Codex** 或 **Antigravity**）作为任务入口与唯一代码写入方；**Gemini** 仅作为按需调用的只读需求梳理与方案复核角色，不作为主 Agent。
 - **免污染上下文共享与全链路脱敏**：协作文件统一存放在工作区 `.anticx/` 并自动写入 `git info/exclude`（既在 `workspace-write` 沙箱读写白名单内，又不污染 `git status` 和 `.gitignore`）；跨模型提取日志、测试输出与 diff 时自动脱敏 API Key、Token、私钥与连接串密码。
 - **结构化独立盲审（防确认偏误）**：通过 `prepare_review_pack` 自动锚定任务初始 `base_head`，一键合成「任务目标 + `D-xxx` 已拍板决策 + 脱敏净 Unified Diff」，刻意剥离编码方对话推理过程，供对端模型按 `[P0]/[P1]/[P2]` + `file:line` 做无偏误审查。
-- **≤ 10% 低额度双向接力（自动打包 + Session Delta 续跑 + 桌面通知）**：突发限额未手写 `handoff.md` 时自动采集 Git 实时态并按预算截取本地原生会话日志兜底；切回原 Agent 时优先通过 `resume` 恢复原会话并仅注入期间增量（上下文超限自动回退新会话）；接管进度实时显示在菜单栏/托盘（`⇄`）并在完成或异常退出时推送系统通知。
+- **≤ 10% 低额度双向接力（自动打包 + Session Delta 续跑 + 桌面通知）**：突发限额未手写 `handoff.md` 时自动采集 Git 实时态并按预算截取本地原生会话日志兜底；切回原 Agent 时优先通过 `resume` 恢复原会话并仅注入期间增量（仅在满足下方安全条件时自动回退一次）；接管进度实时显示在菜单栏/托盘（`⇄`）并在完成或异常退出时推送系统通知。
 
 ---
 
@@ -25,6 +25,16 @@
 | **Gemini** | 否（仅只读） | 通过 `agy` / AgentBridge MCP 按需提供只读需求消歧、架构梳理与独立方案复核 |
 
 > 同一任务、同一 worktree 在同一时间始终只保留**一个写入方**（通过 worktree 级文件锁防重入）。
+
+#### 私有代码评审与授权
+
+普通的“帮我检查项目”由当前会话完成。打开自动编排后，技能仍需在构造跨端请求前确认用户已授权接收方、用途和数据范围。只读权限限制写入，脱敏只覆盖部分敏感格式，两者都不能代替授权。
+
+- **可选的外部复核**缺少授权时直接跳过。明确要求外部复核但范围不清时，先确认具体文件和接收方。允许分享某个文件的差异不会同时允许读取整个仓库。
+- **本地盲审包**包含已跟踪文件的差异、未跟踪文件名、路径、提交记录及检查点。工具不会摘录未跟踪文件正文。需要审查这些文件时可在当前会话单独检查。
+- **宿主拒绝派发**后，继续当前会话能完成的工作，不换通道重试。开关关闭或无效时，桥接层阻止本地及上游工具调用。开启时由技能判断授权范围，宿主保留独立审批权，桥接层无法从请求文本验证用户授权。
+
+可在仓库根目录运行 `python3 -m unittest discover -s agentbridge-kit/tests -v`。测试使用临时 Git 仓库和本地模拟服务，无需登录模型账号。
 
 ### 2. 「AI 额度」与 Skill / 脚本联动配置
 
@@ -56,6 +66,18 @@
 | `.anticx/sessions.json` | 当前 worktree 双端最近一次 `session_id` 与交接 `HEAD` 映射，支撑切回时的 Delta `resume` |
 | `.anticx/history.jsonl` | 轻量 AI 改动归属账本：记录每次接力的方向、模型、执行模式、`start_head..end_head` 提交跨度与触达文件清单 |
 
+#### 并发接力与改动统计
+
+- **进度同步**采用跨进程文件锁。后台任务更新和桌面端清除操作共用 `active-takeovers.json.lock`。运行中的任务不会因历史条数限制被清掉，已结束的任务也不会被延迟到达的进度改回运行中。
+- **文件统计**比较接力开始前与结束后的暂存状态、内容、模式及提交差异。保留未跟踪文件和完整路径清单，不计入未变的原有改动。基线不可用时显示“未知”。统计反映这段时间的净变化，不能区分同时操作的其他编辑器或用户。
+- **执行超时**默认 1200 秒，续跑和回退共用总时限。可用 `python3 agentbridge-kit/current/takeover.py --target codex --timeout 1800 --follow` 调整。超时后终止该次执行的进程树，记录失败和退出码 124，不自动重跑。退出跟随只会停止显示进度。
+
+#### 恢复失败与工作区隔离
+
+- **自动重试**仅限明确的会话不存在、无效或上下文超限等恢复错误。脚本核对分支、提交、暂存区、已修改及未跟踪文件的内容与关键交接文件。必须两次快照都成功且相同、没有执行迹象且自动编排仍开启，才允许回退一次。额度不足、普通异常、已执行命令或无法判断时保留失败结果。Git 忽略的普通文件和外部服务的副作用无法单靠快照判定，手动重启前请核对进度记录。
+- **会话归属**以结构化工作目录、工作区根目录或可验证的接力记录为准。允许同一仓库内的子目录，排除嵌套仓库、混合工作区和仅在正文中提到路径的记录。指定对话来源时只返回该来源。缺少工作区信息的日志不会被自动引用。
+- **升级和迁移**时，旧版没有归属标记的对话缓存、历史记录和无法验证的会话 ID 不再自动采用。原文件不会因安装而删除。复制或移动仓库后，若检查点或会话账本仍指向旧目录，工具会停止打包。请先单独保存旧的 `.anticx/`，再在新目录建立当前项目的交接记录。
+
 #### MCP 工具与 CLI 子命令对照（无 MCP 时 CLI 可独立完成全部操作）
 
 | MCP 工具（`bridge.mjs`） | 等价 CLI 命令（`takeover.py`） | 说明 |
@@ -77,12 +99,14 @@
   ```sh
   zsh install.sh
   ```
-  自动同步最新脚本至双端插件目录，停止旧版进程后安装 `AI 额度.app` 到 `/Applications`（或 `~/Applications`）并启动，同时安装 Antigravity Plugin 与 Codex Plugin（若存在 `~/.agents/skills/agentbridge-coordinator` 也会一并同步；支持 `--skip-app`、`--skip-antigravity`、`--skip-codex`、`--rebuild`、`--no-launch`）。
-- **Windows (PowerShell)**：先将 [Windows x64 发行 ZIP][windows-x64-download] 保存到项目的 `quota-meter/releases/` 目录（或运行 `.\quota-meter\windows\Publish.ps1` 本地构建），再运行：
+  已签名的本机构建只在源码、资源、工具链和签名配置一致时复用。升级会先验证新应用，保留旧版，替换或启动失败时恢复旧版。可用 `--rebuild` 强制重建，或用 `--skip-app`、`--skip-antigravity`、`--skip-codex`、`--no-launch` 调整安装步骤。Linux 只执行插件相关步骤。
+- **Windows (PowerShell)**：将 [Windows x64 发行 ZIP][windows-x64-download] 保存到 `quota-meter/releases/` 后运行以下命令。
   ```powershell
   .\Install.ps1
   ```
-  自动同步插件脚本、关闭旧版进程、解压安装 `AIQuotaMeter.exe` 到 `%LOCALAPPDATA%\AIQuotaMeter` 并创建开始菜单快捷方式，同时安装双端插件（支持 `-SkipApp`、`-SkipAntigravity`、`-SkipCodex`、`-NoLaunch`）。
+  安装器先解包并检查程序，再替换现有安装。相同内容会复用，替换或启动失败时恢复旧目录。`-Rebuild` 用当前源码生成并安装新包，`-PackagePath` 可指定本地 ZIP。使用 `-NoShortcut` 可跳过开始菜单快捷方式。
+
+桌面应用和 Antigravity 插件升级时，终端会输出备份路径。Windows ZIP 重新打包也会保留前一个发行包。Codex 插件继续由 Codex CLI 安装并报告错误。
 
 ### 1. 单独运行「AI 额度」桌面端
 
@@ -119,7 +143,7 @@
   # 3. Codex -> Antigravity 低额度接力（未传 handoff.md 时自动合成兜底交接包）
   python3 agentbridge-kit/current/takeover.py --target agy
 
-  # 4. Antigravity -> Codex 切回接力（自动识别原会话执行 Delta resume，超限自动回退新会话）
+  # 4. Antigravity -> Codex 切回接力（自动识别原会话执行 Delta resume，仅在确认可安全重试时回退一次）
   python3 agentbridge-kit/current/takeover.py --target codex
 
   # 5. 按需检索上一任对话切片 / 查看 AI 改动归属历史
@@ -146,13 +170,19 @@
 | ↳ [quota-meter/build/](quota-meter/build/) | 本机构建输出（含 macOS `AI 额度.app`） |
 | ↳ [GitHub Releases](https://github.com/SamChowRock/anticx/releases) | [Windows x64 自包含发行包][windows-x64-download] |
 | ↳ [quota-meter/docs/handoff/](quota-meter/docs/handoff/) | [macOS](quota-meter/docs/handoff/macos.md) 与 [Windows](quota-meter/docs/handoff/windows.md) 平台实现交接文档 |
-| [install.sh](install.sh) / [Install.ps1](Install.ps1) | 跨平台一键安装脚本：自动同步核心脚本并安装「AI 额度」桌面端、Antigravity Plugin 与 Codex Plugin |
+| [install.sh](install.sh) / [Install.ps1](Install.ps1) | 跨平台一键安装脚本，安装「AI 额度」桌面端、Antigravity Plugin 与 Codex Plugin |
 | [antigravity-plugin/](antigravity-plugin/anticx/README.md) | 独立可分发的 Antigravity Plugin（`anticx`）源码 |
 | [codex-plugin/](codex-plugin/plugins/anticx/README.md) | 独立可分发的 OpenAI Codex Plugin（`anticx`）与本地 Marketplace 源码 |
 | [agentbridge-kit/](agentbridge-kit/README.md) | AgentBridge 协作配置、接力脚本单一真源与历史模板集合 |
 | ↳ [agentbridge-kit/current/](agentbridge-kit/current/) | 当前现行 `SKILL.md`、`AGENTS.md`、环境自检 `check_quota_meter.py` 与双向接力脚本 `takeover.py` |
 
 ---
+
+## 开发与持续集成
+
+接力和环境检查由 `agentbridge-kit/current/` 维护。桥接源码位于 `quota-meter/macos/AgentBridge/bridge.mjs`。修改后运行 `python3 scripts/sync-distributed.py` 生成独立插件和 Windows 桥接副本。安装器直接使用仓库中的发布副本。
+
+`python3 scripts/sync-distributed.py --check` 检查副本是否一致。`python3 -m unittest discover -s agentbridge-kit/tests -v` 运行离线回归测试。GitHub Actions 在 macOS 和 Windows 运行回归、自检及构建，并在 Windows 测试安装新生成的 ZIP。测试无需登录模型账号。
 
 ## 从源码构建「AI 额度」
 

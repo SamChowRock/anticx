@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,7 @@ else:
 ANTICX_DIRNAME = ".anticx"
 ACTIVE_TAKEOVERS_FILENAME = "active-takeovers.json"
 MAX_ACTIVE_TAKEOVER_ITEMS = 8
+DEFAULT_TIMEOUT_SECONDS = 1200
 SHORT_HANDOFF_THRESHOLD = 240
 DEFAULT_TRANSCRIPT_BUDGET = 12000
 DEFAULT_REVIEW_DIFF_BUDGET = 24000
@@ -50,9 +53,9 @@ QUOTA_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 RESUME_FALLBACK_ERROR_RE = re.compile(
-    r"(?:context_length_exceeded|context window|maximum context|token limit|prompt is too long|"
-    r"session.*not found|conversation.*not found|no such session|unknown session|invalid session|"
-    r"invalid conversation|cannot resume|failed to (?:load|resume))",
+    r"^(?:error:\s*)?(?:context_length_exceeded\b|(?:maximum )?context (?:length|window) (?:is |was )?exceeded\b|"
+    r"prompt is too long\b|(?:session|conversation)(?: [\w.-]+)? not found\b|"
+    r"(?:no such|unknown|invalid) (?:session|conversation)\b)",
     re.IGNORECASE,
 )
 
@@ -234,7 +237,35 @@ def resolve_git_root(worktree: Path | None = None) -> Path:
         cwd=cwd,
         text=True,
     ).strip()
-    return Path(out).resolve()
+    root = Path(out).resolve()
+    if (root / ANTICX_DIRNAME).is_symlink():
+        raise ValueError("Shared .anticx symlinks cannot isolate worktree state")
+    return root
+
+
+def matches_worktree(root: Path, value: Any, *, allow_subdir: bool = False) -> bool:
+    """Require a real absolute directory and never cross a nested Git root."""
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        return False
+    try:
+        path = Path(value).resolve(strict=True)
+        if not path.is_dir():
+            return False
+        if allow_subdir and root in path.parents:
+            while path != root:
+                if (path / ".git").exists():
+                    return False
+                path = path.parent
+        return path == root
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def verified_run(root: Path, run_dir: Path, target: str) -> bool:
+    if target not in {"codex", "agy"} or not run_dir.is_absolute():
+        return False
+    info = read_json_file(run_dir / "run.json") or {}
+    return info.get("target") == target and matches_worktree(root, info.get("worktree"))
 
 
 def ensure_anticx_dir(root: Path) -> Path:
@@ -284,6 +315,31 @@ def worktree_scope(root: Path) -> str:
 def update_active_takeovers_feed(entry: dict[str, Any]) -> None:
     pref_dir = quota_meter_preferences_dir()
     feed_path = pref_dir / ACTIVE_TAKEOVERS_FILENAME
+    try:
+        pref_dir.mkdir(parents=True, exist_ok=True)
+        # Lock a stable sibling: replacing the JSON changes its inode. The
+        # desktop "clear finished" action uses the same lock and byte range.
+        with Path(str(feed_path) + ".lock").open("a+b") as lock:
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    if os.name == "posix":
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        lock.seek(0)
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            _merge_takeover_feed(feed_path, entry)
+    except OSError as exc:
+        # Do not abort an agent just because the optional tray is unavailable.
+        print(f"AntiCX: 更新接力状态失败 ({exc.errno})", file=sys.stderr)
+
+
+def _merge_takeover_feed(feed_path: Path, entry: dict[str, Any]) -> None:
     now_ts = time.time()
     now_iso = utc_now_iso()
 
@@ -298,6 +354,8 @@ def update_active_takeovers_feed(entry: dict[str, Any]) -> None:
     for item in items:
         item_id = str(item.get("id"))
         if item_id == entry_id:
+            if item.get("state") in {"completed", "failed", "interrupted"}:
+                return
             merged = dict(item)
             merged.update(entry)
             merged["updated_at"] = now_iso
@@ -336,12 +394,10 @@ def update_active_takeovers_feed(entry: dict[str, Any]) -> None:
     payload = {
         "version": 1,
         "updated_at": now_iso,
-        "items": cleaned[:MAX_ACTIVE_TAKEOVER_ITEMS],
+        "items": [item for i, item in enumerate(cleaned)
+                  if i < MAX_ACTIVE_TAKEOVER_ITEMS or item.get("state") in {"running", "fallback"}],
     }
-    try:
-        atomic_write_json(feed_path, payload)
-    except OSError:
-        pass
+    atomic_write_json(feed_path, payload)
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +408,7 @@ def update_active_takeovers_feed(entry: dict[str, Any]) -> None:
 def append_attribution_event(root: Path, event: dict[str, Any]) -> None:
     anticx_dir = ensure_anticx_dir(root)
     history_path = anticx_dir / "history.jsonl"
-    record = {"timestamp": utc_now_iso(), **event}
+    record = {"timestamp": utc_now_iso(), **event, "worktree": str(root)}
     try:
         with history_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -372,7 +428,7 @@ def read_attribution_history(root: Path, limit: int = 20) -> list[dict[str, Any]
                 continue
             try:
                 obj = json.loads(line)
-                if isinstance(obj, dict):
+                if isinstance(obj, dict) and obj.get("worktree") == str(root):
                     records.append(obj)
             except ValueError:
                 continue
@@ -381,23 +437,75 @@ def read_attribution_history(root: Path, limit: int = 20) -> list[dict[str, Any]
     return records[-max(1, limit) :]
 
 
-def collect_touched_files(root: Path, start_head: str | None, end_head: str | None) -> list[str]:
-    files: set[str] = set()
-    if start_head and end_head and start_head != end_head and git_ref_exists(root, start_head) and git_ref_exists(root, end_head):
-        committed = git_output(root, ["diff", "--name-only", f"{start_head}..{end_head}"])
-        for line in committed.splitlines():
-            if line.strip():
-                files.add(line.strip())
-    for line in git_output(root, ["diff", "--name-only"]).splitlines():
-        if line.strip():
-            files.add(line.strip())
-    for line in git_output(root, ["diff", "--cached", "--name-only"]).splitlines():
-        if line.strip():
-            files.add(line.strip())
-    for line in git_output(root, ["ls-files", "--others", "--exclude-standard"]).splitlines():
-        if line.strip():
-            files.add(line.strip())
-    return sorted(files)[:50]
+def file_signature(path: Path) -> str:
+    """Hash file content and mode without dereferencing a symlink."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return "missing"
+    digest = hashlib.sha256(str(mode).encode() + b"\0")
+    if stat.S_ISLNK(mode):
+        digest.update(os.fsencode(os.readlink(path)))
+    elif stat.S_ISREG(mode):
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    else:
+        raise ValueError("Unsupported worktree entry")
+    return digest.hexdigest()
+
+
+def dirty_snapshot(root: Path) -> tuple[bytes, dict[str, str]]:
+    """NUL-delimited paths preserve spaces, Unicode, newlines and rename endpoints."""
+    status = subprocess.run(
+        ["git", "status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all"],
+        cwd=root, capture_output=True, timeout=15, check=True,
+    )
+    if status.stderr or not status.stdout.startswith(b"# branch.oid "):
+        raise ValueError("Incomplete worktree status")
+    files = {}
+    for record in status.stdout.split(b"\0"):
+        if not record or record.startswith(b"# "):
+            continue
+        if record.startswith(b"? "):
+            name = record[2:]
+            index = "untracked"
+        elif record.startswith(b"1 "):
+            fields = record.split(b" ", 8)
+            if len(fields) != 9 or fields[2] != b"N...":
+                raise ValueError("Unsupported entry or submodule")
+            name = fields[8]
+            index = fields[7].decode("ascii")
+        else:
+            raise ValueError("Unmerged or unknown worktree entry")
+        rel = os.fsdecode(name)
+        if not rel.startswith(".anticx/"):
+            files[rel] = index + ":" + file_signature(root / rel)
+    return status.stdout, files
+
+
+def collect_touched_files(root: Path, start_head: str, end_head: str,
+                          baseline: dict[str, str] | None) -> list[str] | None:
+    """Net change since handoff. Never claim every dirty path on a failed snapshot."""
+    if baseline is None:
+        return None
+    try:
+        _, after = dirty_snapshot(root)
+        changed = {name for name, value in after.items() if baseline.get(name) != value}
+        if start_head != end_head:
+            args = (["diff", "--no-renames", "--name-only", "-z", start_head, end_head]
+                    if start_head != "UNBORN" else ["ls-tree", "-rz", "--name-only", end_head])
+            diff = subprocess.check_output(["git", *args], cwd=root, timeout=15)
+            changed.update(os.fsdecode(name) for name in diff.split(b"\0") if name)
+        # A pre-existing edit may be committed unchanged, or restored to a clean file.
+        for name in baseline.keys() - after.keys():
+            if file_signature(root / name) == baseline[name].split(":", 1)[1]:
+                changed.discard(name)
+            else:
+                changed.add(name)
+        return sorted(changed)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def format_attribution_markdown(records: list[dict[str, Any]]) -> str:
@@ -435,7 +543,7 @@ def load_checkpoint(root: Path) -> dict[str, Any]:
     path = root / ANTICX_DIRNAME / "checkpoint.json"
     data = read_json_file(path)
     live_head = git_output(root, ["rev-parse", "HEAD"])
-    if data:
+    if data and matches_worktree(root, data.get("worktree")):
         data.setdefault("version", 1)
         data.setdefault("worktree", str(root))
         data.setdefault("base_head", data.get("head") or live_head)
@@ -607,26 +715,16 @@ def build_blind_review_pack(
         if ln.strip()
     ]
 
-    untracked_previews: list[str] = []
-    for rel in untracked[:12]:
-        candidate = root / rel
-        if candidate.is_file():
-            try:
-                snippet = candidate.read_text(encoding="utf-8", errors="replace")[:2000]
-                untracked_previews.append(f"--- /dev/null\n+++ b/{rel}\n{snippet}")
-            except OSError:
-                continue
-
-    combined_diff = raw_diff
-    if untracked_previews:
-        combined_diff = (combined_diff + "\n\n" + "\n\n".join(untracked_previews)).strip()
-    redacted_diff = truncate_middle(redact_secrets(combined_diff) or "(no diff detected)", max(1000, max_diff_chars))
+    # Untracked files may be local notes, credentials or links outside this worktree.
+    redacted_diff = truncate_middle(redact_secrets(raw_diff) or "(no tracked diff detected)", max(1000, max_diff_chars))
 
     cp_md = format_checkpoint_markdown(cp)
     goal_section = redact_secrets(goal.strip()) if goal and goal.strip() else ""
 
     lines = [
         "# AntiCX Independent Blind Review Pack",
+        "",
+        "> Local review only. Sharing private material requires explicit user authorization for the destination and scope.",
         "",
         "## Reviewer Contract (No Coder Chain-of-Thought Attached)",
         "- You are performing an independent, read-only code review.",
@@ -653,10 +751,10 @@ def build_blind_review_pack(
         ]
     )
     if untracked:
-        lines.extend(["", "## Untracked Files", "\n".join(f"- `{u}`" for u in untracked[:30])])
+        lines.extend(["", "## Untracked Files (names only, content excluded)", "\n".join(f"- `{u}`" for u in untracked[:30])])
     lines.extend(["", "## Unified Diff (Redacted)", f"```diff\n{redacted_diff}\n```", ""])
 
-    markdown = "\n".join(lines)
+    markdown = redact_secrets("\n".join(lines))
     review_path = anticx_dir / "review-pack.md"
     if save_file:
         atomic_write_text(review_path, markdown)
@@ -707,7 +805,6 @@ def parse_codex_jsonl_file(path: Path, expected_root: Path | None = None) -> tup
     session_id: str | None = None
     matched_cwd = expected_root is None
     turns: list[tuple[str, str]] = []
-    expected_str = str(expected_root) if expected_root else ""
 
     name_uuids = UUID_RE.findall(path.stem)
     if name_uuids:
@@ -715,7 +812,7 @@ def parse_codex_jsonl_file(path: Path, expected_root: Path | None = None) -> tup
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for idx, line in enumerate(handle):
+            for line in handle:
                 line = line.strip()
                 if not line:
                     continue
@@ -737,17 +834,13 @@ def parse_codex_jsonl_file(path: Path, expected_root: Path | None = None) -> tup
                 if ev_type in {"session_meta", "turn_context"}:
                     if isinstance(payload.get("id"), str) and payload["id"].strip():
                         session_id = payload["id"].strip()
-                    cwd_val = payload.get("cwd") or obj.get("cwd")
-                    if isinstance(cwd_val, str) and expected_root is not None:
-                        try:
-                            resolved_cwd = Path(cwd_val).resolve()
-                            if resolved_cwd == expected_root or expected_root in resolved_cwd.parents:
-                                matched_cwd = True
-                            elif idx < 15 and not matched_cwd:
+                    if expected_root is not None:
+                        for metadata in (payload, obj):
+                            if "cwd" not in metadata:
+                                continue
+                            if not matches_worktree(expected_root, metadata["cwd"], allow_subdir=True):
                                 return None, []
-                        except OSError:
-                            if cwd_val == expected_str:
-                                matched_cwd = True
+                            matched_cwd = True
 
                 if ev_type == "response_item":
                     p_type = str(payload.get("type", ""))
@@ -802,9 +895,7 @@ def parse_agy_transcript_file(
     except OSError:
         return None, []
 
-    if expected_root is not None and str(expected_root) not in raw_text:
-        return None, []
-
+    matched = expected_root is None
     turns: list[tuple[str, str]] = []
     for line in raw_text.splitlines():
         line = line.strip()
@@ -816,6 +907,17 @@ def parse_agy_transcript_file(
             continue
         if not isinstance(obj, dict):
             continue
+        if expected_root is not None:
+            # Never treat text, uploaded paths or command output as session ownership.
+            metadata = [obj]
+            if obj.get("type") in ("session_meta", "turn_context") and isinstance(obj.get("payload"), dict):
+                metadata.append(obj["payload"])
+            for entry in metadata:
+                for key in ("cwd", "workspace_root", "workspaceRoot"):
+                    if key in entry:
+                        if not matches_worktree(expected_root, entry[key], allow_subdir=(key == "cwd")):
+                            return None, []
+                        matched = True
         source = str(obj.get("source", ""))
         step_type = str(obj.get("type", ""))
         content = obj.get("content")
@@ -827,7 +929,7 @@ def parse_agy_transcript_file(
             txt = clean_turn_text(content)
             if txt:
                 turns.append(("assistant", txt))
-    return conv_id, turns
+    return (conv_id, turns) if matched else (None, [])
 
 
 def parse_agy_result_json(path: Path) -> tuple[str | None, list[tuple[str, str]]]:
@@ -1005,7 +1107,13 @@ def session_ledger_paths(root: Path, state_dir: Path | None = None) -> list[Path
 def load_session_ledger(root: Path, state_dir: Path | None = None) -> dict[str, Any]:
     for candidate in session_ledger_paths(root, state_dir):
         data = read_json_file(candidate)
-        if data and isinstance(data.get("sessions"), dict):
+        if data and isinstance(data.get("sessions"), dict) and matches_worktree(root, data.get("worktree")):
+            # Older versions could infer a session ID from a path mentioned in prose.
+            # Recover only from a verified run, or a new native metadata match.
+            if data.get("scope_version") != 2:
+                for entry in data["sessions"].values():
+                    if isinstance(entry, dict):
+                        entry.pop("session_id", None)
             return data
     return {"worktree": str(root), "sessions": {}, "last_handoff": None}
 
@@ -1013,6 +1121,7 @@ def load_session_ledger(root: Path, state_dir: Path | None = None) -> dict[str, 
 def save_session_ledger(root: Path, ledger: dict[str, Any], state_dir: Path | None = None) -> None:
     ensure_anticx_dir(root)
     ledger["worktree"] = str(root)
+    ledger["scope_version"] = 2
     for target_path in session_ledger_paths(root, state_dir):
         try:
             atomic_write_json(target_path, ledger)
@@ -1041,7 +1150,10 @@ def refresh_ledger_from_previous_runs(root: Path, ledger: dict[str, Any]) -> dic
         if not isinstance(entry, dict):
             continue
         if not entry.get("session_id") and entry.get("last_run_dir"):
-            sid = extract_run_session_id(agent, Path(str(entry["last_run_dir"])))
+            run_dir = Path(str(entry["last_run_dir"]))
+            if not verified_run(root, run_dir, agent):
+                continue
+            sid = extract_run_session_id(agent, run_dir)
             if sid:
                 entry["session_id"] = sid
                 entry["updated_at"] = utc_now_iso()
@@ -1051,6 +1163,19 @@ def refresh_ledger_from_previous_runs(root: Path, ledger: dict[str, Any]) -> dic
 # ---------------------------------------------------------------------------
 # Automatic Context Packing & Transcript Reader
 # ---------------------------------------------------------------------------
+
+
+def read_scoped_cache(root: Path) -> str:
+    path = root / ANTICX_DIRNAME / "last-transcript.md"
+    try:
+        if path.is_symlink():
+            return ""
+        header, _, body = path.read_text(encoding="utf-8").partition("\n")
+        if header.startswith("Worktree: ") and matches_worktree(root, json.loads(header[10:])):
+            return redact_secrets(body)
+    except (OSError, ValueError):
+        pass
+    return ""
 
 
 def collect_transcript_for_worktree(
@@ -1064,7 +1189,7 @@ def collect_transcript_for_worktree(
 ) -> dict[str, Any]:
     cached_path = root / ANTICX_DIRNAME / "last-transcript.md"
     if source == "cached":
-        text = redact_secrets(cached_path.read_text(encoding="utf-8")) if cached_path.is_file() else ""
+        text = read_scoped_cache(root)
         if query and text:
             lines = [ln for ln in text.splitlines() if query.lower() in ln.lower()]
             text = "\n".join(lines) if lines else f"No cached lines matched query: {query!r}"
@@ -1129,9 +1254,11 @@ def collect_transcript_for_worktree(
             if isinstance(last, dict) and last.get("run_dir"):
                 rdir = Path(str(last["run_dir"]))
                 rtarget = str(last.get("target", ""))
+                if not verified_run(root, rdir, rtarget):
+                    continue
                 if rtarget == "codex" and (rdir / "result.jsonl").is_file():
                     sid, turns = parse_codex_jsonl_file(rdir / "result.jsonl", expected_root=None)
-                elif (rdir / "result.json").is_file():
+                elif rtarget == "agy" and (rdir / "result.json").is_file():
                     sid, turns = parse_agy_result_json(rdir / "result.json")
                 else:
                     sid, turns = None, []
@@ -1159,20 +1286,10 @@ def collect_transcript_for_worktree(
                         "transcript": formatted,
                     }
 
-    if cached_path.is_file():
-        try:
-            cached_text = redact_secrets(cached_path.read_text(encoding="utf-8"))
-            if query:
-                paragraphs = [p for p in cached_text.split("\n#### ") if query.lower() in p.lower()]
-                cached_text = "\n#### ".join(paragraphs) if paragraphs else f"No cached turns matched query: {query!r}"
-            return {
-                "source": "cached",
-                "session_id": None,
-                "transcript": cached_text[:max_chars],
-                "cached_path": str(cached_path),
-            }
-        except OSError:
-            pass
+    if source == "auto" and cached_path.is_file():
+        cached = collect_transcript_for_worktree(root, source="cached", max_chars=max_chars, query=query)
+        if cached["transcript"]:
+            return cached
 
     return {"source": "none", "session_id": None, "transcript": ""}
 
@@ -1213,6 +1330,14 @@ def pack_worktree_context(
 ) -> dict[str, Any]:
     anticx_dir = ensure_anticx_dir(root)
     outgoing_agent = "codex" if target == "agy" else "agy"
+    # A copied state directory can also contain an unscoped handoff or test log.
+    for name in ("checkpoint.json", "sessions.json"):
+        state = read_json_file(anticx_dir / name)
+        if state and not matches_worktree(root, state.get("worktree")):
+            raise ValueError(f".anticx/{name} 的工作区归属不匹配，已停止打包并保留现有文件。")
+    for name in ("handoff.md", "last-test.log", "history.jsonl"):
+        if (anticx_dir / name).is_symlink():
+            raise ValueError(f".anticx/{name} 是符号链接，无法确认交接材料归属。")
 
     branch = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]) or "HEAD"
     head = git_output(root, ["rev-parse", "HEAD"]) or "UNBORN"
@@ -1248,7 +1373,8 @@ def pack_worktree_context(
     )
     transcript_slice = redact_secrets(str(transcript_info.get("transcript") or "").strip())
     if transcript_slice:
-        atomic_write_text(anticx_dir / "last-transcript.md", transcript_slice + "\n")
+        header = "Worktree: " + json.dumps(str(root), ensure_ascii=False)
+        atomic_write_text(anticx_dir / "last-transcript.md", f"{header}\n{transcript_slice}\n")
 
     ledger = refresh_ledger_from_previous_runs(root, load_session_ledger(root, state_dir))
     outgoing_sid = source_session_override or (
@@ -1469,6 +1595,7 @@ def build_agy_command(
     prompt: str,
     *,
     resume_session_id: str | None = None,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> tuple[list[str], str | None]:
     agy = resolve_agy_bin(env)
     if agy is None:
@@ -1516,7 +1643,7 @@ def build_agy_command(
         cmd.extend(["--model", model])
     if resume_session_id:
         cmd.extend(["--resume", resume_session_id])
-    cmd.extend(["--output-format", "stream-json", "--print-timeout", "1200s", "-p", prompt])
+    cmd.extend(["--output-format", "stream-json", "--print-timeout", f"{timeout_seconds}s", "-p", prompt])
     return cmd, model
 
 
@@ -1552,26 +1679,56 @@ def build_codex_command(
 # ---------------------------------------------------------------------------
 
 
-def worktree_fingerprint(root: Path) -> tuple[str, str]:
-    return (
-        git_output(root, ["rev-parse", "HEAD"]),
-        git_output(root, ["status", "--porcelain", "-uno"]),
-    )
+def worktree_fingerprint(root: Path) -> str | None:
+    """Compare HEAD, index, dirty and untracked content without saving file bodies."""
+    try:
+        status, files = dirty_snapshot(root)
+        digest = hashlib.sha256(status)
+        for rel, signature in sorted(files.items()):
+            digest.update(os.fsencode(rel) + b"\0" + signature.encode())
+        for name in ("handoff.md", "checkpoint.json", "context-pack.md"):
+            digest.update(file_signature(root / ANTICX_DIRNAME / name).encode())
+        return digest.hexdigest()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def should_fallback_to_fresh(
     exit_code: int,
     combined_output: str,
-    before_fp: tuple[str, str],
-    after_fp: tuple[str, str],
+    before_fp: str | None,
+    after_fp: str | None,
 ) -> bool:
-    if exit_code == 0:
+    if exit_code <= 0 or not before_fp or before_fp != after_fp:
         return False
     if QUOTA_ERROR_RE.search(combined_output):
         return False
-    if before_fp == after_fp:
-        return True
-    return bool(RESUME_FALLBACK_ERROR_RE.search(combined_output))
+    # Fail closed on evidence of tool activity, responses, or unknown output.
+    # An unchanged Git snapshot alone cannot rule out external side effects.
+    recognized = False
+    for line in combined_output.splitlines():
+        message = line.strip()
+        if not message:
+            continue
+        if message.startswith("{"):
+            try:
+                event = json.loads(message)
+            except ValueError:
+                return False
+            kind = event.get("type") or event.get("event")
+            if kind in ("thread.started", "turn.started", "init"):
+                continue
+            if kind not in ("error", "turn.failed"):
+                return False
+            error = event.get("error") or event
+            if isinstance(error, dict):
+                message = error.get("message") or error.get("code")
+            else:
+                message = error
+        if not isinstance(message, str) or not RESUME_FALLBACK_ERROR_RE.match(message):
+            return False
+        recognized = True
+    return recognized
 
 
 def agent_display_name(agent: str) -> str:
@@ -1712,6 +1869,28 @@ def append_progress_line(progress_log_path: Path, message: str) -> None:
         pass
 
 
+def stop_agent_tree(proc: subprocess.Popen) -> None:
+    """Only terminate the process group created for this agent."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            # The leader can exit while a descendant still ignores SIGTERM.
+            time.sleep(0.5)
+            proc.poll()  # Reap a terminated leader before probing the remaining group.
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=5)
+
+
 def run_monitored_command(
     cmd: list[str],
     *,
@@ -1723,8 +1902,11 @@ def run_monitored_command(
     target: str,
     progress_log_path: Path,
     on_summary: Any,
+    deadline: float,
     poll_interval: float = 1.0,
 ) -> int:
+    if time.monotonic() >= deadline:
+        return 124
     stdout_path.parent.mkdir(parents=True, exist_ok=True)
     stderr_path.parent.mkdir(parents=True, exist_ok=True)
     stderr_start = stderr_path.stat().st_size if (stderr_mode == "a" and stderr_path.is_file()) else 0
@@ -1737,6 +1919,8 @@ def run_monitored_command(
             stdin=subprocess.DEVNULL,
             stdout=out_h,
             stderr=err_h,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         out_offset = 0
         out_buf = b""
@@ -1818,11 +2002,19 @@ def run_monitored_command(
                         append_progress_line(progress_log_path, f"[stderr] {cleaned}")
                     err_buf = b""
 
-        while proc.poll() is None:
-            drain_streams(final=False)
-            time.sleep(poll_interval)
-        drain_streams(final=True)
-        return proc.returncode
+        try:
+            while proc.poll() is None:
+                if time.monotonic() >= deadline:
+                    stop_agent_tree(proc)
+                    drain_streams(final=True)
+                    return 124
+                drain_streams(final=False)
+                time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
+            drain_streams(final=True)
+            return proc.returncode
+        finally:
+            if proc.poll() is None:
+                stop_agent_tree(proc)
 
 
 def run_worker(spec_path: Path) -> int:
@@ -1843,17 +2035,13 @@ def run_worker(spec_path: Path) -> int:
     diagnostics_path = Path(spec["diagnostics"])
     progress_log_path = Path(spec.get("progress_log") or (run_dir / "progress.log"))
     run_json_path = run_dir / "run.json"
-    env = dict(spec.get("env") or os.environ)
-    started_ts = time.time()
+    # The launcher passes the filtered environment directly to this process.
+    env = os.environ.copy()
+    started_ts = time.monotonic()
+    timeout_seconds = spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    deadline = started_ts + timeout_seconds
 
     win_lock_handle = None
-    if sys.platform == "win32" and msvcrt is not None and spec.get("lock_path"):
-        try:
-            win_lock_handle = Path(spec["lock_path"]).open("a+")
-            win_lock_handle.seek(0)
-            msvcrt.locking(win_lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return 2
 
     def push_live_feed(state_name: str, mode_name: str, summary_text: str) -> None:
         update_active_takeovers_feed(
@@ -1876,6 +2064,13 @@ def run_worker(spec_path: Path) -> int:
         )
 
     try:
+        if sys.platform == "win32" and msvcrt is not None and spec.get("lock_path"):
+            win_lock_handle = Path(spec["lock_path"]).open("a+b")
+            win_lock_handle.seek(0)
+            msvcrt.locking(win_lock_handle.fileno(), msvcrt.LK_NBLCK, 1)
+            (run_dir / "lock.ready").touch()
+        if spec.get("wait_for_launcher") and sys.stdin.buffer.read(1) != b"1":
+            raise RuntimeError("启动进程未完成初始化")
         resume_cmd: list[str] | None = spec.get("resume_cmd")
         fresh_cmd: list[str] = spec["fresh_cmd"]
         resumed_sid: str | None = spec.get("resume_session_id")
@@ -1894,6 +2089,7 @@ def run_worker(spec_path: Path) -> int:
             resume_err = run_dir / "resume_attempt.stderr"
             exit_code = run_monitored_command(
                 resume_cmd,
+                deadline=deadline,
                 cwd=root,
                 env=env,
                 stdout_path=resume_out,
@@ -1903,11 +2099,12 @@ def run_worker(spec_path: Path) -> int:
                 progress_log_path=progress_log_path,
                 on_summary=lambda s: push_live_feed("running", "resume", s),
             )
-            after_fp = worktree_fingerprint(root)
+            after_fp = worktree_fingerprint(root) if exit_code != 0 and before_fp else None
             out_txt = resume_out.read_text(encoding="utf-8", errors="replace") if resume_out.is_file() else ""
             err_txt = resume_err.read_text(encoding="utf-8", errors="replace") if resume_err.is_file() else ""
 
-            if should_fallback_to_fresh(exit_code, f"{out_txt}\n{err_txt}", before_fp, after_fp):
+            if (exit_code != 124 and time.monotonic() < deadline and is_auto_orchestration_enabled()
+                    and should_fallback_to_fresh(exit_code, f"{out_txt}\n{err_txt}", before_fp, after_fp)):
                 final_mode = "fresh_fallback"
                 append_progress_line(
                     progress_log_path,
@@ -1933,6 +2130,7 @@ def run_worker(spec_path: Path) -> int:
 
                 exit_code = run_monitored_command(
                     fresh_cmd,
+                    deadline=deadline,
                     cwd=root,
                     env=env,
                     stdout_path=result_path,
@@ -1943,6 +2141,11 @@ def run_worker(spec_path: Path) -> int:
                     on_summary=lambda s: push_live_feed("fallback", final_mode, s),
                 )
             else:
+                if exit_code != 0:
+                    append_progress_line(
+                        progress_log_path,
+                        "续跑失败，未自动重试。请核对已有改动、命令执行记录和错误信息后再决定是否重新接力。",
+                    )
                 shutil.move(str(resume_out), str(result_path))
                 with diagnostics_path.open("a", encoding="utf-8") as diag_h:
                     if err_txt:
@@ -1950,6 +2153,7 @@ def run_worker(spec_path: Path) -> int:
         else:
             exit_code = run_monitored_command(
                 fresh_cmd,
+                deadline=deadline,
                 cwd=root,
                 env=env,
                 stdout_path=result_path,
@@ -1966,8 +2170,10 @@ def run_worker(spec_path: Path) -> int:
         end_head = git_output(root, ["rev-parse", "HEAD"])
         end_branch = git_output(root, ["rev-parse", "--abbrev-ref", "HEAD"]) or branch
         now = utc_now_iso()
-        duration_sec = round(max(0.0, time.time() - started_ts), 2)
-        touched_files = collect_touched_files(root, start_head, end_head)
+        duration_sec = round(time.monotonic() - started_ts, 2)
+        timed_out = exit_code == 124 and time.monotonic() >= deadline
+        touched_files = collect_touched_files(root, start_head, end_head, spec.get("baseline"))
+        count = len(touched_files) if touched_files is not None else None
         commits_added: list[str] = []
         if start_head and end_head and start_head != end_head and git_ref_exists(root, start_head):
             commits_added = [
@@ -1979,6 +2185,7 @@ def run_worker(spec_path: Path) -> int:
         info = read_json_file(run_json_path) or {}
         info["mode"] = final_mode
         info["exit_code"] = exit_code
+        info["timed_out"] = timed_out
         info["completed_at"] = now
         info["duration_sec"] = duration_sec
         info["files_touched"] = touched_files
@@ -1987,8 +2194,6 @@ def run_worker(spec_path: Path) -> int:
             info["session_id"] = detected_sid
         if end_head:
             info["end_head"] = end_head
-        atomic_write_json(run_json_path, info)
-
         ledger = load_session_ledger(root, state_dir)
         sessions = ledger.setdefault("sessions", {})
         prev_entry = sessions.get(target) if isinstance(sessions.get(target), dict) else {}
@@ -2015,6 +2220,7 @@ def run_worker(spec_path: Path) -> int:
                 "mode": final_mode,
                 "session_id": detected_sid,
                 "exit_code": exit_code,
+                "timed_out": timed_out,
                 "duration_sec": duration_sec,
                 "start_head": start_head,
                 "end_head": end_head,
@@ -2025,11 +2231,14 @@ def run_worker(spec_path: Path) -> int:
 
         final_state = "completed" if exit_code == 0 else "failed"
         status_word = "已完成" if exit_code == 0 else f"异常退出 (exit {exit_code})"
-        touched_note = f"（改动 {len(touched_files)} 个文件）" if touched_files else ""
+        if timed_out:
+            status_word = f"接力超时（{timeout_seconds} 秒）"
+            append_progress_line(progress_log_path, status_word + "，已停止执行，未自动重试。")
+        touched_note = f"（改动 {count} 个文件）" if count is not None else "（改动统计不可用）"
         final_summary = f"{agent_display_name(from_agent)} → {agent_display_name(target)} {status_word}{touched_note}"
         append_progress_line(
             progress_log_path,
-            f"接力结束：state={final_state}, exit={exit_code}, 耗时={duration_sec}s, 改动文件={len(touched_files)}",
+            f"接力结束：state={final_state}, exit={exit_code}, 耗时={duration_sec}s, 改动文件={count if count is not None else '未知'}",
         )
         update_active_takeovers_feed(
             {
@@ -2043,16 +2252,32 @@ def run_worker(spec_path: Path) -> int:
                 "model": selected_model,
                 "mode": final_mode,
                 "state": final_state,
+                "timed_out": timed_out,
                 "exit_code": exit_code,
                 "completed_at": now,
-                "files_touched_count": len(touched_files),
+                "files_touched_count": count,
                 "commits_count": len(commits_added),
                 "log_path": str(progress_log_path),
                 "summary": final_summary,
             }
         )
 
+        # Publish the completion marker last, after the history and feed are consistent.
+        atomic_write_json(run_json_path, info)
         return exit_code
+    except Exception as exc:
+        now = utc_now_iso()
+        message = f"接力进程异常 ({type(exc).__name__})：{compact_one_line(str(exc))}"
+        append_progress_line(progress_log_path, message)
+        info = read_json_file(run_json_path) or {}
+        info.update(exit_code=1, completed_at=now, error=message,
+                    duration_sec=round(time.monotonic() - started_ts, 2))
+        update_active_takeovers_feed({"id": run_id, "state": "failed", "exit_code": 1,
+                                      "completed_at": now, "summary": message})
+        append_attribution_event(root, {"event": "takeover_completed", "run_id": run_id,
+                                       "target": target, "exit_code": 1, "error": message})
+        atomic_write_json(run_json_path, info)
+        return 1
     finally:
         if win_lock_handle is not None:
             try:
@@ -2253,17 +2478,20 @@ def cmd_pack(argv: list[str]) -> int:
 
 
 def resolve_watch_run_dir(run_id: str | None, worktree: Path | None, state_dir: Path) -> Path | None:
-    if run_id:
-        candidate = state_dir / run_id
-        if candidate.is_dir():
-            return candidate
-        return None
-
-    root: Path | None = None
     try:
         root = resolve_git_root(worktree)
-    except Exception:
-        root = None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+    def in_scope(candidate: Path) -> bool:
+        if candidate.parent != state_dir or candidate.is_symlink():
+            return False
+        info = read_json_file(candidate / "run.json") or {}
+        return matches_worktree(root, info.get("worktree"))
+
+    if run_id:
+        candidate = state_dir / run_id
+        return candidate if in_scope(candidate) else None
 
     feed_path = quota_meter_preferences_dir() / ACTIVE_TAKEOVERS_FILENAME
     feed = read_json_file(feed_path)
@@ -2274,7 +2502,7 @@ def resolve_watch_run_dir(run_id: str | None, worktree: Path | None, state_dir: 
             for item in items
             if isinstance(item, dict)
             and item.get("id")
-            and (root is None or item.get("worktree") == str(root))
+            and item.get("worktree") == str(root)
         ]
         matching.sort(
             key=lambda x: (
@@ -2285,20 +2513,19 @@ def resolve_watch_run_dir(run_id: str | None, worktree: Path | None, state_dir: 
         )
         for item in matching:
             candidate = state_dir / str(item["id"])
-            if candidate.is_dir():
+            if in_scope(candidate):
                 return candidate
 
-    if root is not None:
-        ledger = load_session_ledger(root, state_dir)
-        last = ledger.get("last_handoff") if isinstance(ledger, dict) else None
-        if isinstance(last, dict) and last.get("run_dir"):
-            candidate = Path(str(last["run_dir"]))
-            if candidate.is_dir():
-                return candidate
+    last = load_session_ledger(root, state_dir).get("last_handoff")
+    if isinstance(last, dict) and last.get("run_dir"):
+        candidate = Path(str(last["run_dir"]))
+        if in_scope(candidate):
+            return candidate
     return None
 
 
-def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0) -> int:
+def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0,
+                       worker: subprocess.Popen | None = None) -> int:
     run_json_path = run_dir / "run.json"
     info = read_json_file(run_json_path) or {}
     progress_log_path = Path(info.get("progress_log") or (run_dir / "progress.log"))
@@ -2357,7 +2584,9 @@ def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0) -> int:
             completed_at = latest_info.get("completed_at")
             if completed_at:
                 break
-            if isinstance(pid, int) and pid > 0 and not is_pid_alive(pid):
+            if worker is not None and worker.poll() is not None:
+                break
+            if not isinstance(pid, int) or pid <= 0 or not is_pid_alive(pid):
                 break
             time.sleep(max(0.2, poll_interval))
     except KeyboardInterrupt:
@@ -2371,9 +2600,11 @@ def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0) -> int:
     latest_info = read_json_file(run_json_path) or info
     completed_at = latest_info.get("completed_at")
     exit_code = latest_info.get("exit_code")
-    touched = latest_info.get("files_touched") or []
+    touched = latest_info.get("files_touched")
 
     if not completed_at and exit_code is None:
+        latest_info.update(completed_at=utc_now_iso(), exit_code=1, error="后台接力进程已异常中断")
+        atomic_write_json(run_json_path, latest_info)
         run_id = latest_info.get("id")
         if isinstance(run_id, str) and run_id:
             update_active_takeovers_feed(
@@ -2389,7 +2620,7 @@ def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0) -> int:
         return 1
 
     print(
-        f"=== 接力结束 (exit={exit_code}, 改动文件={len(touched)}) ===",
+        f"=== 接力结束 (exit={exit_code}, 改动文件={len(touched) if touched is not None else '未知'}) ===",
         flush=True,
     )
     if last_msg_path.is_file():
@@ -2446,6 +2677,8 @@ def run_takeover_cli(argv: list[str]) -> int:
     parser.add_argument("--source-session", help="Optional outgoing session ID to record for later resume.")
     parser.add_argument("--resume-session", help="Explicit target session ID to resume with delta handoff.")
     parser.add_argument("--no-resume", action="store_true", help="Force a fresh session instead of resuming.")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, metavar="SECONDS",
+                        help="Combined resume and fresh execution budget in seconds (default: 1200).")
     parser.add_argument(
         "--follow",
         action="store_true",
@@ -2453,6 +2686,8 @@ def run_takeover_cli(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
+    if not 1 <= args.timeout <= 2_147_483_647:
+        parser.error("--timeout must be a positive number of seconds up to 2147483647")
     if not is_auto_orchestration_enabled():
         parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 接力。\n")
 
@@ -2480,6 +2715,10 @@ def run_takeover_cli(argv: list[str]) -> int:
                 parser.exit(2, "Another takeover is still running in this worktree.\n")
         elif sys.platform == "win32" and msvcrt is not None:
             try:
+                # Keep byte 1 until the worker owns byte 0. A second launcher
+                # cannot enter the gap between the initial check and takeover.
+                lock.seek(1)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 lock.seek(0)
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 lock.seek(0)
@@ -2532,7 +2771,7 @@ def run_takeover_cli(argv: list[str]) -> int:
 
         full_prompt = (
             f"阅读 AGENTS.md、交接记录 {rel_handoff} 以及自动上下文快照 {rel_pack}"
-            "（若存在 .anticx/checkpoint.json 一并核对，细节不明时可按需读取 .anticx/last-transcript.md 或调用 read_handoff_transcript）。"
+            "（需要更多细节时使用 get_checkpoint 或 read_handoff_transcript 核对当前工作区记录）。"
             "核对分支、HEAD 和已有改动，在交接授权的项目范围内继续剩余工作。"
             "保留已有修改，按项目约定执行相关测试，将实际进度、关键决策和验证结果及时写回交接记录与 .anticx/checkpoint.json。"
             "直接使用当前配置的模型执行，避免在接管进程内再次套娃派发其他写入方。"
@@ -2544,14 +2783,16 @@ def run_takeover_cli(argv: list[str]) -> int:
                 parser, env, args.model, args.effort, full_prompt, summary
             )
         else:
-            fresh_cmd, selected_model = build_agy_command(parser, env, args.model, full_prompt)
+            fresh_cmd, selected_model = build_agy_command(
+                parser, env, args.model, full_prompt, timeout_seconds=args.timeout
+            )
 
         resume_cmd: list[str] | None = None
         if resume_sid:
             delta_summary = build_delta_summary(root, base_head, current_head)
             delta_prompt = (
                 f"写入权已切回当前会话。请结合交接记录 {rel_handoff} 与实时快照 {rel_pack} 继续剩余工作"
-                "（如需上一任对话细节可按需查看 .anticx/last-transcript.md 或调用 read_handoff_transcript）。\n\n"
+                "（如需上一任对话细节可调用 read_handoff_transcript 核对当前工作区记录）。\n\n"
                 f"{delta_summary}\n\n"
                 "保留已有改动，执行相关测试，将进度与决策更新至交接记录及 .anticx/checkpoint.json，避免套娃派发其他写入方。"
             )
@@ -2572,13 +2813,21 @@ def run_takeover_cli(argv: list[str]) -> int:
                     args.model,
                     delta_prompt,
                     resume_session_id=resume_sid,
+                    timeout_seconds=args.timeout,
                 )
 
         result.touch()
         diagnostics.touch()
         progress_log.touch()
 
+        try:
+            _, baseline = dirty_snapshot(root)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            baseline = None
         worker_spec = {
+            "wait_for_launcher": True,
+            "timeout_seconds": args.timeout,
+            "baseline": baseline,
             "run_id": run_id,
             "worktree": str(root),
             "branch": branch,
@@ -2595,7 +2844,6 @@ def run_takeover_cli(argv: list[str]) -> int:
             "resume_session_id": resume_sid,
             "resume_cmd": resume_cmd,
             "fresh_cmd": fresh_cmd,
-            "env": env,
         }
         spec_path = run_dir / "worker_spec.json"
         atomic_write_json(spec_path, worker_spec)
@@ -2603,7 +2851,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         popen_kwargs: dict[str, Any] = {
             "cwd": root,
             "env": env,
-            "stdin": subprocess.DEVNULL,
+            "stdin": subprocess.PIPE,
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
         }
@@ -2619,10 +2867,18 @@ def run_takeover_cli(argv: list[str]) -> int:
             [sys.executable, str(Path(__file__).resolve()), "--_worker", str(spec_path)],
             **popen_kwargs,
         )
+        if sys.platform == "win32":
+            ready_deadline = time.monotonic() + 15
+            while not (run_dir / "lock.ready").exists():
+                if child.poll() is not None or time.monotonic() >= ready_deadline:
+                    child.stdin.close()
+                    parser.exit(2, "接力进程未能取得工作区锁，已取消启动。\n")
+                time.sleep(0.05)
 
         mode = "resume" if resume_cmd else "fresh"
         info: dict[str, Any] = {
             "id": run_id,
+            "timeout_seconds": args.timeout,
             "pid": child.pid,
             "from_agent": outgoing_agent,
             "target": args.target,
@@ -2655,7 +2911,7 @@ def run_takeover_cli(argv: list[str]) -> int:
                 "model": selected_model,
                 "mode": mode,
                 "start_head": current_head,
-                "dirty_files_at_handoff": collect_touched_files(root, None, None),
+                "dirty_files_at_handoff": sorted(baseline) if baseline is not None else None,
             },
         )
 
@@ -2698,10 +2954,13 @@ def run_takeover_cli(argv: list[str]) -> int:
         t_sessions[args.target] = t_updated
         save_session_ledger(root, ledger, state)
 
+        # A fast child must not finish before the parent publishes "running".
+        child.stdin.write(b"1")
+        child.stdin.close()
         print(json.dumps(info, ensure_ascii=False), flush=True)
 
     if args.follow:
-        return watch_takeover_run(run_dir)
+        return watch_takeover_run(run_dir, worker=child)
     return 0
 
 
