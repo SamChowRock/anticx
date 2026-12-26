@@ -2,7 +2,9 @@
 param([string]$CodexPath)
 $ErrorActionPreference = 'Stop'
 if (-not $CodexPath) {
-    $exe = Get-Command codex.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $candidates = @(Get-Command codex -CommandType Application -ErrorAction SilentlyContinue)
+    $exe = $candidates | Where-Object { $_.Source -like '*.exe' } | Select-Object -First 1
+    if (-not $exe) { $exe = $candidates | Select-Object -First 1 }
     $CodexPath = if ($exe) { $exe.Source } else { Join-Path $env:LOCALAPPDATA 'Programs\OpenAI\Codex\bin\codex.exe' }
 }
 if (-not (Test-Path -LiteralPath $CodexPath -PathType Leaf)) {

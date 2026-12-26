@@ -30,7 +30,17 @@ replace_anticx_directory() (
         [[ ! -d "$backup" ]] || print -u2 "Backup retained at $backup/previous"
         return 1
     fi
-    [[ -z "$backup" ]] || print -r -- "Backup: $backup/previous"
+    if [[ -n "$backup" ]]; then
+        print -r -- "Backup: $backup/previous"
+        local old_backups=("${dest:h}"/.anticx-backup.*(N/Om))
+        if (( ${#old_backups[@]} > 2 )); then
+            local stale
+            for stale in "${old_backups[@]:2}"; do
+                [[ "$stale" == "$backup" ]] && continue
+                rm -rf -- "$stale" 2>/dev/null || true
+            done
+        fi
+    fi
 )
 
 anticx_macos_build_key() (

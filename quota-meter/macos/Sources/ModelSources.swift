@@ -336,7 +336,16 @@ enum TakeoverMonitor {
         let lock = open(targetURL.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard lock >= 0 else { return }
         defer { close(lock) }
-        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
+        var locked = false
+        for attempt in 0..<8 {
+            if flock(lock, LOCK_EX | LOCK_NB) == 0 {
+                locked = true
+                break
+            }
+            if errno != EWOULDBLOCK && errno != EAGAIN { return }
+            if attempt < 7 { usleep(25_000) }
+        }
+        guard locked else { return }
         guard let rawData = try? Data(contentsOf: targetURL),
               var feed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
               let items = feed["items"] as? [[String: Any]] else { return }
@@ -397,9 +406,6 @@ enum AgyRoute: String, CaseIterable, Sendable {
             entry.label.isEmpty ? nil : (entry.id, entry.label)
         })
         let saved = selected(at: url)
-        if self == .antigravity, url == nil, let saved, available.contains(saved) {
-            try? AntigravitySettingsSync.sync(modelID: saved, labels: labelsByID, clearAppStateWhenNil: false)
-        }
         let selection = saved.map(AgyModels.split)
         return ModelCatalog(
             options: AgyModels.options(availableEntries),

@@ -92,6 +92,20 @@ struct GeminiQuotaChecks {
         TakeoverMonitor.clearFinished(at: feedURL, pidChecker: { _ in false })
         precondition(TakeoverMonitor.read(at: feedURL, now: now).isEmpty)
 
+        // Read-only catalog refresh must not rewrite Antigravity's app state file.
+        let modelPref = directory.appendingPathComponent("antigravity-model")
+        try Data("gemini-4-carbon-medium\n".utf8).write(to: modelPref)
+        let appState = directory.appendingPathComponent("antigravity_state.pbtxt")
+        let cliSettings = directory.appendingPathComponent("settings.json")
+        try Data("last_selected_agent_model:  MODEL_PLACEHOLDER_M401\n".utf8).write(to: appState)
+        _ = AgyRoute.antigravity.catalog(ids: ["gemini-4-carbon-medium"], at: modelPref)
+        let beforeSelect = try String(contentsOf: appState, encoding: .utf8)
+        precondition(beforeSelect.contains("MODEL_PLACEHOLDER_M401"))
+        try AgyRoute.antigravity.select(model: "gemini-4-carbon", effort: "medium", at: modelPref,
+                                        cliSettingsURL: cliSettings, appStateURL: appState)
+        let afterSelect = try String(contentsOf: appState, encoding: .utf8)
+        precondition(afterSelect.contains("MODEL_PLACEHOLDER_M437"))
+
         print("Gemini English and Chinese parsing, cache expiry and recovery, takeover feed, and provider order passed.")
     }
 }

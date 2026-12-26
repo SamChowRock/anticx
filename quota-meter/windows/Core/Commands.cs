@@ -39,7 +39,10 @@ public sealed record ToolCommand(string Executable, string[] Prefix)
     {
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var path = FindExecutable("agy", Path.Combine(local, "agy", "bin", "agy.exe"), Path.Combine(home, ".local", "bin", "agy"));
+        var path = FindExecutable("agy",
+            Path.Combine(local, "agy", "bin", "agy.exe"),
+            Path.Combine(home, ".gemini", "antigravity-cli", "bin", "agy.exe"),
+            Path.Combine(home, ".local", "bin", "agy"));
         return path is null ? null : new(path, []);
     }
 

@@ -161,3 +161,47 @@ export function serve({input, output}) {
                 self.assertIn("+reviewable change", pack)
                 self.assertNotIn("UNTRACKED_PRIVATE_NOTE", pack)
                 self.assertNotIn("CheckpointMarker123", pack)
+
+    def test_redacts_json_secrets_hyphenated_headers_and_oauth_tokens(self):
+        self.toggle.write_text("on")
+        self.command("git", "init", "-q")
+        tracked = self.repo / "config.json"
+        tracked.write_text("{}\n")
+        self.command("git", "add", "config.json")
+        self.command("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", "commit", "-qm", "seed")
+        tracked.write_text(
+            '{"api_key": "JsonApiSecret9999", "password": "JsonPassword8888", '
+            '"access_token": "ya29.a0AfH6SMBx0123456789ABCDEF"}\n'
+            'X-API-Key: HeaderSecret7777\n'
+        )
+        for source in [CLI, *BRIDGES]:
+            with self.subTest(source=source):
+                if source == CLI:
+                    pack = self.command(sys.executable, CLI, "review-pack")
+                else:
+                    pack = self.rpc(source, call("prepare_review_pack"))["result"]["content"][0]["text"]
+                for secret in ("JsonApiSecret9999", "JsonPassword8888", "a0AfH6SMBx0123456789ABCDEF", "HeaderSecret7777"):
+                    self.assertNotIn(secret, pack)
+                self.assertIn("REDACTED", pack)
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM check uses posix signal")
+    def test_merged_bridge_exits_on_sigterm(self):
+        self.toggle.write_text("on")
+        for bridge in BRIDGES:
+            with self.subTest(bridge=bridge):
+                proc = subprocess.Popen(["node", bridge], cwd=self.repo, env=self.env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode() + b"\n")
+                    proc.stdin.flush()
+                    proc.stdout.readline()
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    proc.stdin.close()
+                    proc.stdout.close()
+                    proc.stderr.close()

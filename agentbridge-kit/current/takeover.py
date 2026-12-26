@@ -69,6 +69,8 @@ RESUME_FALLBACK_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
 # Secret Redaction Patterns (vendor-neutral before cross-provider context transfer)
 PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -78,7 +80,9 @@ KNOWN_TOKEN_RE = re.compile(
     r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}"
     r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{24,}"
+    r"|glpat-[A-Za-z0-9_\-]{20,}"
     r"|AIza[0-9A-Za-z\-_]{30,}"
+    r"|ya29\.[0-9A-Za-z\-_.]{20,}"
     r"|xox[baprs]-[A-Za-z0-9\-]{16,}"
     r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
     r"|(?:hf|npm)_[A-Za-z0-9]{20,}"
@@ -90,8 +94,9 @@ BEARER_RE = re.compile(
 )
 CREDENTIAL_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s/]{4,})(@)")
 SECRET_ASSIGN_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CLIENT_SECRET|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*"
-    r"\s*[:=]\s*[\"']?)([^\s\"',;]{8,})([\"']?)"
+    r"(?i)\b([A-Z0-9_-]*(?:API[-_]?KEY|CLIENT[-_]?SECRET|ACCESS[-_]?KEY|PRIVATE[-_]?KEY|"
+    r"ACCESS[-_]?TOKEN|REFRESH[-_]?TOKEN|AUTH[-_]?TOKEN|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_-]*"
+    r"[\"']?\s*[:=]\s*[\"']?)([^\s\"',;\}]{8,})([\"']?)"
 )
 SAFE_PLACEHOLDER_PREFIXES = ("<", "[", "$", "{", "/", "./", "../", "YOUR_", "EXAMPLE")
 
@@ -314,6 +319,34 @@ def state_base_dir() -> Path:
     return state
 
 
+def prune_stale_run_dirs(state_dir: Path, max_age_seconds: int = 7 * 86400) -> None:
+    """Remove completed run folders older than max_age_seconds without touching active runs."""
+    now = time.time()
+    try:
+        entries = list(state_dir.iterdir())
+    except OSError:
+        return
+    for folder in entries:
+        if not re.fullmatch(r"[a-f0-9]{32}", folder.name) or folder.is_symlink() or not folder.is_dir():
+            continue
+        meta = None
+        for name in ("run.json", "task.json"):
+            candidate = folder / name
+            if not candidate.is_symlink() and candidate.is_file():
+                meta = read_json_file(candidate)
+                if meta:
+                    break
+        if not meta:
+            continue
+        completed = parse_iso_timestamp(meta.get("completed_at"))
+        if completed is None or (now - completed) <= max_age_seconds:
+            continue
+        pid = meta.get("pid")
+        if isinstance(pid, int) and is_pid_alive(pid):
+            continue
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def worktree_scope(root: Path) -> str:
     return hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
 
@@ -466,7 +499,7 @@ def file_signature(path: Path) -> str:
     return digest.hexdigest()
 
 
-def dirty_snapshot(root: Path) -> tuple[bytes, dict[str, str]]:
+def dirty_snapshot(root: Path, *, allow_submodules: bool = False) -> tuple[bytes, dict[str, str]]:
     """NUL-delimited paths preserve spaces, Unicode, newlines and rename endpoints."""
     status = subprocess.run(
         ["git", "status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=all"],
@@ -481,17 +514,28 @@ def dirty_snapshot(root: Path) -> tuple[bytes, dict[str, str]]:
         if record.startswith(b"? "):
             name = record[2:]
             index = "untracked"
+            rel = os.fsdecode(name)
+            if rel.startswith(".anticx/"):
+                continue
+            target_path = root / rel
+            if allow_submodules and not target_path.is_symlink() and target_path.is_dir():
+                continue
+            files[rel] = index + ":" + file_signature(target_path)
         elif record.startswith(b"1 "):
             fields = record.split(b" ", 8)
-            if len(fields) != 9 or fields[2] != b"N...":
+            if len(fields) != 9:
+                raise ValueError("Unsupported entry or submodule")
+            if fields[2] != b"N...":
+                if allow_submodules and fields[2].startswith(b"S"):
+                    continue
                 raise ValueError("Unsupported entry or submodule")
             name = fields[8]
             index = fields[7].decode("ascii")
+            rel = os.fsdecode(name)
+            if not rel.startswith(".anticx/"):
+                files[rel] = index + ":" + file_signature(root / rel)
         else:
             raise ValueError("Unmerged or unknown worktree entry")
-        rel = os.fsdecode(name)
-        if not rel.startswith(".anticx/"):
-            files[rel] = index + ":" + file_signature(root / rel)
     return status.stdout, files
 
 
@@ -501,7 +545,7 @@ def collect_touched_files(root: Path, start_head: str, end_head: str,
     if baseline is None:
         return None
     try:
-        _, after = dirty_snapshot(root)
+        _, after = dirty_snapshot(root, allow_submodules=True)
         changed = {name for name, value in after.items() if baseline.get(name) != value}
         if start_head != end_head:
             args = (["diff", "--no-renames", "--name-only", "-z", start_head, end_head]
@@ -1189,6 +1233,19 @@ def read_scoped_cache(root: Path) -> str:
     return ""
 
 
+def filter_cached_transcript(text: str, query: str) -> str:
+    needle = query.lower()
+    if "\n#### " in text:
+        parts = text.split("\n#### ")
+        header = parts[0] if parts[0].lstrip().startswith("### ") else ""
+        turns = [f"#### {chunk}" for chunk in parts[1:] if needle in chunk.lower()]
+        if turns:
+            return (f"{header}\n\n" if header else "") + "\n\n".join(turns)
+        return f"No cached turns matched query: {query!r}"
+    lines = [ln for ln in text.splitlines() if needle in ln.lower()]
+    return "\n".join(lines) if lines else f"No cached turns matched query: {query!r}"
+
+
 def collect_transcript_for_worktree(
     root: Path,
     *,
@@ -1202,8 +1259,7 @@ def collect_transcript_for_worktree(
     if source == "cached":
         text = read_scoped_cache(root)
         if query and text:
-            lines = [ln for ln in text.splitlines() if query.lower() in ln.lower()]
-            text = "\n".join(lines) if lines else f"No cached lines matched query: {query!r}"
+            text = filter_cached_transcript(text, query)
         return {
             "source": "cached",
             "session_id": None,
@@ -1574,7 +1630,8 @@ def resolve_agy_bin(env: dict[str, str]) -> Path | None:
     ]
     if sys.platform == "win32":
         local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
-        fallbacks.insert(0, local / "agy/bin/agy.exe")
+        appdata = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
+        fallbacks = [local / "agy/bin/agy.exe", appdata / "npm/agy.cmd", *fallbacks]
     return resolve_executable("agy", env, "AGY_BIN", fallbacks)
 
 
@@ -1588,7 +1645,8 @@ def resolve_codex_bin(env: dict[str, str]) -> Path | None:
     ]
     if sys.platform == "win32":
         local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
-        fallbacks.insert(0, local / "Programs/OpenAI/Codex/bin/codex.exe")
+        appdata = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
+        fallbacks = [local / "Programs/OpenAI/Codex/bin/codex.exe", appdata / "npm/codex.cmd", *fallbacks]
     return resolve_executable("codex", env, "CODEX_BIN", fallbacks)
 
 
@@ -1599,8 +1657,27 @@ def valid_agy_model(model: str) -> bool:
     )
 
 
+def parse_agy_model_ids(output: str) -> set[str]:
+    cleaned = ANSI_ESCAPE_RE.sub("", output)
+    ids: set[str] = set()
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        token = line.split("\t", 1)[0].strip() if "\t" in line else line.split(None, 1)[0].strip()
+        if valid_agy_model(token):
+            ids.add(token)
+    return ids
+
+
+def _report_command_error(parser: argparse.ArgumentParser | None, message: str) -> None:
+    if parser is not None:
+        parser.error(message)
+    raise ValueError(message)
+
+
 def build_agy_command(
-    parser: argparse.ArgumentParser,
+    parser: argparse.ArgumentParser | None,
     env: dict[str, str],
     explicit_model: str | None,
     prompt: str,
@@ -1611,7 +1688,7 @@ def build_agy_command(
 ) -> tuple[list[str], str | None]:
     agy = resolve_agy_bin(env)
     if agy is None:
-        parser.error("Antigravity CLI is unavailable")
+        _report_command_error(parser, "Antigravity CLI is unavailable")
 
     model = explicit_model
     if model is None:
@@ -1625,7 +1702,7 @@ def build_agy_command(
 
     if model is not None:
         if not valid_agy_model(model):
-            parser.error("Choose a standalone Antigravity model ID.")
+            _report_command_error(parser, "Choose a standalone Antigravity model ID.")
         try:
             listed = subprocess.run(
                 [str(agy), "models"],
@@ -1637,10 +1714,10 @@ def build_agy_command(
                 check=True,
             )
         except (OSError, subprocess.SubprocessError):
-            parser.error("Cannot confirm the available Antigravity models.")
-        ids = {line.split("\t", 1)[0].strip() for line in listed.stdout.splitlines() if line.strip()}
+            _report_command_error(parser, "Cannot confirm the available Antigravity models.")
+        ids = parse_agy_model_ids(listed.stdout)
         if model not in ids:
-            parser.error("The selected Antigravity model or effort is unavailable.")
+            _report_command_error(parser, "The selected Antigravity model or effort is unavailable.")
 
     cmd = [
         str(agy),
@@ -1662,7 +1739,7 @@ def build_agy_command(
 
 
 def build_codex_command(
-    parser: argparse.ArgumentParser,
+    parser: argparse.ArgumentParser | None,
     env: dict[str, str],
     explicit_model: str | None,
     explicit_effort: str | None,
@@ -1673,7 +1750,7 @@ def build_codex_command(
 ) -> tuple[list[str], str | None]:
     codex = resolve_codex_bin(env)
     if codex is None:
-        parser.error("Codex CLI is unavailable")
+        _report_command_error(parser, "Codex CLI is unavailable")
 
     # This flag selects both workspace-write and automatic approval review.
     cmd = [str(codex), "exec", "--approve-for-me"]
@@ -2746,6 +2823,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         state = state_base_dir()
     except RuntimeError as exc:
         parser.exit(2, f"{exc}\n")
+    prune_stale_run_dirs(state)
 
     scope = worktree_scope(root)
     lock_path = state / f"{scope}.lock"
@@ -2863,7 +2941,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         progress_log.touch()
 
         try:
-            _, baseline = dirty_snapshot(root)
+            _, baseline = dirty_snapshot(root, allow_submodules=True)
         except (OSError, ValueError, subprocess.SubprocessError):
             baseline = None
         worker_spec = {

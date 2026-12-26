@@ -19,13 +19,19 @@ Check(codeQuota.Rows.Count == 2 && codeQuota.Lowest == 0 && codeQuota.Rows[0].Re
 Check(QuotaParsers.Codex(codex.RootElement, now.AddHours(1)).Lowest is null, "Expired Codex windows");
 
 using var agy = JsonDocument.Parse("""
-    {"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
-    {"window":"5h","remaining_fraction":0.29,"reset_time":"2099-12-22T18:00:00Z"},
-    {"window":"weekly","remaining_fraction":0},{"window":"daily","remaining_amount":14},{"window":"monthly"}]}]}}}
+    {"status":"SUCCESS","num_turns":0,"command":{"data":{"groups":[
+    {"name":"Gemini Models","buckets":[
+    {"id":"gemini-5h","window":"5h","remaining_fraction":0.29,"reset_time":"2099-12-22T18:00:00Z"},
+    {"id":"gemini-weekly","remaining_fraction":0},{"window":"daily","remaining_amount":14},{"window":"monthly"}]},
+    {"name":"Claude / Third-Party","buckets":[{"id":"3p-5h","remaining_fraction":0.5}]}]}}}
     """);
 var agyQuota = QuotaParsers.Antigravity(agy.RootElement, now);
-Check(agyQuota.Lowest == 0 && agyQuota.Rows.Select(row => row.Display).SequenceEqual(["29%", "0%", "14"]),
-    "Antigravity counts, percentages and missing buckets");
+Check(agyQuota.Lowest == 0 && agyQuota.HasGroup(QuotaGroupKind.AntigravityGemini)
+    && agyQuota.HasGroup(QuotaGroupKind.AntigravityCC)
+    && agyQuota.LowestFor(QuotaGroupKind.AntigravityCC) == 50
+    && agyQuota.Rows.Select(row => row.Display).SequenceEqual(["29%", "0%", "14", "50%"])
+    && agyQuota.Rows[1].Window == "每周" && agyQuota.Rows[3].Window == "5 小时",
+    "Antigravity counts, percentages, ID suffixes, group classification and missing buckets");
 
 var gemini = QuotaParsers.Gemini("""
     Current usage
@@ -62,11 +68,14 @@ Check(cache.Merge(new QuotaReport([new("5 小时", 1, Reset: captured)]), captur
 cache.Merge(QuotaParsers.Gemini("Weekly limit 1% used Resets Jan 2 at 01:00"), captured.AddDays(6));
 Check(cache.Merge(missing, captured.AddDays(8)).Rows.Count == 1
     && cache.Merge(missing, captured.AddDays(8).AddHours(5)).Rows.Count == 0, "Weekly year boundary");
+var janFirst = new DateTimeOffset(2027, 1, 1, 0, 10, 0, TimeSpan.FromHours(8));
+Check(cache.Merge(QuotaParsers.Gemini("Weekly limit 50% used Resets Dec 31 at 23:55"), janFirst).Rows.Count == 0,
+    "Stale December reset on Jan 1 expires immediately");
 
 var models = """
     Fetching available models...
     gemini-4-neon-low	Gemini 4 Neon (Low)
-    gemini-4-neon-high	Gemini 4 Neon (High)
+    gemini-4-neon-high  Gemini 4 Neon (High)
     gemini-4-neon-high	Duplicate
     gemini-4-carbon-max	Gemini 4 Carbon (Max)
     gemini-pro-orchestrator	Orchestrator

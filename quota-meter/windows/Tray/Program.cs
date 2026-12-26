@@ -44,6 +44,8 @@ internal sealed class Tray : ApplicationContext
     private bool autoOrchestration;
     private string? orchestrationStatus;
     private bool busy;
+    private bool loadingModels;
+    private bool savingModel;
     private bool exiting;
 
     public Tray()
@@ -72,6 +74,7 @@ internal sealed class Tray : ApplicationContext
         panel.ClearTakeoversRequested += ClearFinishedTakeovers;
         panel.ImportRequested += ImportGemini;
         panel.ExitRequested += ExitThread;
+        panel.ThemeChanged += Render;
         updates.Tick += async (_, _) => await RefreshAsync();
         updates.Start();
         takeoverUpdates.Tick += (_, _) => { ExpireGemini(); PollTakeovers(); };
@@ -99,8 +102,9 @@ internal sealed class Tray : ApplicationContext
 
     private async Task RefreshAsync()
     {
-        if (busy || exiting) return;
+        if (busy || savingModel || exiting) return;
         busy = true;
+        loadingModels = true;
         autoOrchestration = preferences.ReadAutoOrchestration();
         PollTakeovers();
         Render();
@@ -109,19 +113,24 @@ internal sealed class Tray : ApplicationContext
             var codex = Codex.ReadAsync(ToolCommand.FindCodex());
             var agy = Agy.ReadAsync(ToolCommand.FindAgy(), preferences);
             var gemini = GeminiWindow.ReadAsync();
-            await Task.WhenAll(codex, agy, gemini);
+            await Task.WhenAll(codex, agy);
             if (exiting) return;
             var codexData = await codex;
             var google = await agy;
-            var geminiQuota = await gemini;
-            geminiQuota = geminiCache.Merge(geminiQuota, DateTimeOffset.Now);
             entries[Provider.Codex] = new(codexData.Quota, codexData.Models);
-            entries[Provider.Gemini] = new(geminiQuota, google.Gemini);
             entries[Provider.Antigravity] = new(google.Quota, google.Antigravity);
+            entries[Provider.Gemini] = entries[Provider.Gemini] with { Models = google.Gemini };
+            loadingModels = false;
+            Render();
+
+            var geminiQuota = geminiCache.Merge(await gemini, DateTimeOffset.Now);
+            if (exiting) return;
+            entries[Provider.Gemini] = entries[Provider.Gemini] with { Quota = geminiQuota };
             checkedAt = DateTimeOffset.Now;
         }
         finally
         {
+            loadingModels = false;
             busy = false;
             if (!exiting) Render();
         }
@@ -129,9 +138,9 @@ internal sealed class Tray : ApplicationContext
 
     private async Task SelectAsync(Provider provider, ModelOption? model, Effort? effort)
     {
-        if (busy || exiting || (provider == Provider.Codex && model is null)) return;
+        if (loadingModels || savingModel || exiting || (provider == Provider.Codex && model is null)) return;
         var entry = entries[provider];
-        busy = true;
+        savingModel = true;
         Render();
         try
         {
@@ -151,7 +160,7 @@ internal sealed class Tray : ApplicationContext
         }
         finally
         {
-            busy = false;
+            savingModel = false;
             if (!exiting) Render();
         }
     }
@@ -240,16 +249,42 @@ internal sealed class Tray : ApplicationContext
     private void Render()
     {
         orchestrationMenuItem.Checked = autoOrchestration;
-        panel.Render(entries, busy, checkedAt, autoOrchestration, orchestrationStatus, takeovers);
-        var values = Enum.GetValues<Provider>().Select(provider => entries[provider].Quota.Lowest).ToArray();
-        var nextIcon = MeterIcon.Create(values);
+        panel.Render(entries, busy, checkedAt, autoOrchestration, orchestrationStatus, takeovers,
+            modelBusy: loadingModels || savingModel);
+        var agyQuota = entries[Provider.Antigravity].Quota;
+        var splitAgy = agyQuota.HasGroup(QuotaGroupKind.AntigravityGemini) && agyQuota.HasGroup(QuotaGroupKind.AntigravityCC);
+        double?[] values;
+        Color[] barColors;
+        string[] labels;
+        if (splitAgy)
+        {
+            var cx = entries[Provider.Codex].Quota.Lowest;
+            var agyA = agyQuota.LowestFor(QuotaGroupKind.AntigravityGemini);
+            var agyCC = agyQuota.LowestFor(QuotaGroupKind.AntigravityCC);
+            var gem = entries[Provider.Gemini].Quota.Lowest;
+            values = [cx, agyA, agyCC, gem];
+            barColors = [MeterIcon.Accents[0], MeterIcon.Accents[1], MeterIcon.Accents[3], MeterIcon.Accents[2]];
+            labels =
+            [
+                $"Cx {(cx is { } p0 ? QuotaRow.FormatPercent(p0) : "—")}",
+                $"A {(agyA is { } p1 ? QuotaRow.FormatPercent(p1) : "—")}",
+                $"cc {(agyCC is { } p2 ? QuotaRow.FormatPercent(p2) : "—")}",
+                $"G {(gem is { } p3 ? QuotaRow.FormatPercent(p3) : "—")}"
+            ];
+        }
+        else
+        {
+            values = Enum.GetValues<Provider>().Select(provider => entries[provider].Quota.Lowest).ToArray();
+            barColors = [MeterIcon.Accents[0], MeterIcon.Accents[1], MeterIcon.Accents[2]];
+            labels = Enum.GetValues<Provider>().Select((provider, index) =>
+                $"{provider} {(values[index] is { } percentage ? QuotaRow.FormatPercent(percentage) : "—")}").ToArray();
+        }
+        var nextIcon = MeterIcon.Create(values, barColors);
         icon.Icon = nextIcon;
         renderedIcon?.Dispose();
         renderedIcon = nextIcon;
         var activeCount = takeovers.Count(t => t.IsActive);
         var prefix = activeCount == 0 ? "" : (activeCount > 1 ? $"⇄{activeCount} · " : "⇄ · ");
-        var labels = Enum.GetValues<Provider>().Select((provider, index) =>
-            $"{provider} {(values[index] is { } percentage ? QuotaRow.FormatPercent(percentage) : "—")}");
         var tooltip = prefix + string.Join(" · ", labels);
         icon.Text = tooltip.Length <= 127 ? tooltip : tooltip[..127];
     }
@@ -270,25 +305,36 @@ internal sealed class Tray : ApplicationContext
 
 internal static partial class MeterIcon
 {
-    internal static readonly Color[] Accents = [Color.FromArgb(67, 199, 167), Color.FromArgb(245, 173, 110), Color.FromArgb(116, 163, 255)];
+    internal static readonly Color[] Accents =
+    [
+        Color.FromArgb(67, 199, 167),
+        Color.FromArgb(245, 173, 110),
+        Color.FromArgb(116, 163, 255),
+        Color.FromArgb(228, 126, 168)
+    ];
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool DestroyIcon(IntPtr handle);
 
-    public static Icon Create(double?[] values)
+    public static Icon Create(double?[] values, Color[]? colors = null)
     {
         using var canvas = new Bitmap(32, 32);
         using var graphics = Graphics.FromImage(canvas);
         using var track = new SolidBrush(Color.FromArgb(100, 132, 145, 162));
+        var palette = colors ?? Accents;
+        var fourBars = values.Length == 4;
+        var startX = fourBars ? 2 : 3;
+        var step = fourBars ? 7 : 10;
+        var width = fourBars ? 5 : 6;
         for (var i = 0; i < values.Length; i++)
         {
-            var x = 3 + i * 10;
-            graphics.FillRectangle(track, x, 4, 6, 24);
+            var x = startX + i * step;
+            graphics.FillRectangle(track, x, 4, width, 24);
             if (values[i] is not { } value) continue;
             var height = Math.Max(2, (float)(value / 100 * 24));
-            using var fill = new SolidBrush(Accents[i]);
-            graphics.FillRectangle(fill, x, 28 - height, 6, height);
+            using var fill = new SolidBrush(palette[i % palette.Length]);
+            graphics.FillRectangle(fill, x, 28 - height, width, height);
         }
         var handle = canvas.GetHicon();
         try { using var native = Icon.FromHandle(handle); return (Icon)native.Clone(); }

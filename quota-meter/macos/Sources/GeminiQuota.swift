@@ -31,8 +31,11 @@ enum GeminiQuota {
                       AXUIElementPerformAction(reload, kAXPressAction as CFString) == .success else {
                     return initial
                 }
+                let reloadDeadline = ProcessInfo.processInfo.systemUptime + 3.6
                 for _ in 0..<8 {
-                    Thread.sleep(forTimeInterval: 0.45)
+                    let remaining = reloadDeadline - ProcessInfo.processInfo.systemUptime
+                    guard remaining > 0 else { break }
+                    Thread.sleep(forTimeInterval: min(0.45, remaining))
                     let current = panelContents(page.window)
                     let reading = parse(current.text)
                     if !reading.groups.isEmpty && current.reloadEnabled { return reading }

@@ -104,8 +104,9 @@ def main() -> None:
     ]
     if sys.platform == "win32":
         local = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
-        codex_fallbacks.insert(0, local / "Programs/OpenAI/Codex/bin/codex.exe")
-        agy_fallbacks.insert(0, local / "agy/bin/agy.exe")
+        appdata = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
+        codex_fallbacks = [local / "Programs/OpenAI/Codex/bin/codex.exe", appdata / "npm/codex.cmd", *codex_fallbacks]
+        agy_fallbacks = [local / "agy/bin/agy.exe", appdata / "npm/agy.cmd", *agy_fallbacks]
 
     install_hint = (
         "在仓库根目录运行 `zsh install.sh`（或从源码构建 `zsh quota-meter/build.sh`）安装「AI 额度」桌面端。"

@@ -10,19 +10,24 @@ namespace AiQuota;
 
 internal sealed class QuotaPanel : Form
 {
-    private static readonly bool Dark =
+    private static bool Dark =>
         Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             "AppsUseLightTheme", 1) is 0 && !SystemInformation.HighContrast;
-    private static readonly Color Canvas = Dark ? Color.FromArgb(28, 32, 39) : SystemColors.Window;
-    private static readonly Color Surface = Dark ? Color.FromArgb(38, 44, 53) : Color.FromArgb(243, 246, 249);
-    private static readonly Color Primary = Dark ? Color.FromArgb(235, 240, 245) : SystemColors.WindowText;
-    private static readonly Color Muted = Dark ? Color.FromArgb(168, 181, 196) : Color.FromArgb(74, 88, 104);
-    private static readonly Color Rule = Dark ? Color.FromArgb(58, 68, 80) : Color.FromArgb(211, 221, 231);
-    private static readonly Color Low = Dark ? Color.FromArgb(255, 178, 128) : Color.FromArgb(161, 58, 21);
-    private static readonly Color Ok = Dark ? Color.FromArgb(108, 214, 158) : Color.FromArgb(27, 118, 68);
-    private static readonly Color Active = Dark ? Color.FromArgb(116, 175, 255) : Color.FromArgb(22, 92, 188);
+    private static Color Canvas => Dark ? Color.FromArgb(28, 32, 39) : SystemColors.Window;
+    private static Color Surface => Dark ? Color.FromArgb(38, 44, 53) : Color.FromArgb(243, 246, 249);
+    private static Color Primary => Dark ? Color.FromArgb(235, 240, 245) : SystemColors.WindowText;
+    private static Color Muted => Dark ? Color.FromArgb(168, 181, 196) : Color.FromArgb(74, 88, 104);
+    private static Color Rule => Dark ? Color.FromArgb(58, 68, 80) : Color.FromArgb(211, 221, 231);
+    private static Color Low => Dark ? Color.FromArgb(255, 178, 128) : Color.FromArgb(161, 58, 21);
+    private static Color Ok => Dark ? Color.FromArgb(108, 214, 158) : Color.FromArgb(27, 118, 68);
+    private static Color Active => Dark ? Color.FromArgb(116, 175, 255) : Color.FromArgb(22, 92, 188);
 
     private readonly TableLayoutPanel root = Stack();
+    private readonly TableLayoutPanel header = Pair();
+    private readonly TableLayoutPanel orchestration = Pair();
+    private readonly TableLayoutPanel footer = Pair();
+    private readonly Label headerTitle = Label("AI 额度", bold: true, large: true);
+    private readonly Label orchestrationTitle = Label("自动编排", bold: true);
     private readonly Panel viewport = new() { AutoScroll = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
     private readonly Label checkedLabel = Label("每 5 分钟刷新", muted: true);
     private readonly Label orchestrationHint = Label("已关闭：仅用当前 Agent，忽略其他", muted: true);
@@ -32,6 +37,7 @@ internal sealed class QuotaPanel : Form
         Anchor = AnchorStyles.Right, AccessibleName = "自动编排"
     };
     private readonly Button refresh = Button("刷新");
+    private readonly Button closeButton = Button("退出");
     private readonly TableLayoutPanel details = Stack();
     private Rectangle anchor;
     private bool syncingToggle;
@@ -42,6 +48,7 @@ internal sealed class QuotaPanel : Form
     public event Action? ClearTakeoversRequested;
     public event Action? ImportRequested;
     public event Action? ExitRequested;
+    public event Action? ThemeChanged;
 
     public QuotaPanel()
     {
@@ -70,19 +77,17 @@ internal sealed class QuotaPanel : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        var header = Pair();
         header.BackColor = Surface;
         header.Padding = new Padding(14, 11, 14, 11);
-        header.Controls.Add(Label("AI 额度", bold: true, large: true), 0, 0);
+        header.Controls.Add(headerTitle, 0, 0);
         refresh.Click += (_, _) => RefreshRequested?.Invoke();
         header.Controls.Add(refresh, 1, 0);
         root.Controls.Add(header, 0, 0);
 
-        var orchestration = Pair();
         orchestration.BackColor = Canvas;
         orchestration.Padding = new Padding(14, 8, 14, 8);
         var orchestrationText = Stack();
-        Add(orchestrationText, Label("自动编排", bold: true));
+        Add(orchestrationText, orchestrationTitle);
         Add(orchestrationText, orchestrationHint);
         orchestration.Controls.Add(orchestrationText, 0, 0);
         orchestrationToggle.CheckedChanged += (_, _) =>
@@ -97,15 +102,56 @@ internal sealed class QuotaPanel : Form
         viewport.Controls.Add(details);
         root.Controls.Add(viewport, 0, 2);
 
-        var footer = Pair();
         footer.BackColor = Surface;
         footer.Padding = new Padding(14, 7, 14, 7);
         footer.Controls.Add(checkedLabel, 0, 0);
-        var close = Button("退出");
-        close.Click += (_, _) => ExitRequested?.Invoke();
-        footer.Controls.Add(close, 1, 0);
+        closeButton.Click += (_, _) => ExitRequested?.Invoke();
+        footer.Controls.Add(closeButton, 1, 0);
         root.Controls.Add(footer, 0, 3);
         Controls.Add(root);
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+    }
+
+    private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs args)
+    {
+        if (args.Category is not (UserPreferenceCategory.General or UserPreferenceCategory.Color or UserPreferenceCategory.Accessibility))
+            return;
+        if (IsDisposed || !IsHandleCreated) return;
+        void RefreshTheme()
+        {
+            if (IsDisposed) return;
+            ApplyChromeTheme();
+            ThemeChanged?.Invoke();
+        }
+        if (InvokeRequired) BeginInvoke(RefreshTheme);
+        else RefreshTheme();
+    }
+
+    private void ApplyChromeTheme()
+    {
+        BackColor = Canvas;
+        ForeColor = Primary;
+        viewport.BackColor = Canvas;
+        header.BackColor = Surface;
+        headerTitle.ForeColor = Primary;
+        orchestration.BackColor = Canvas;
+        orchestrationTitle.ForeColor = Primary;
+        orchestrationHint.ForeColor = Muted;
+        orchestrationToggle.ForeColor = Primary;
+        footer.BackColor = Surface;
+        checkedLabel.ForeColor = Muted;
+        foreach (var btn in new[] { refresh, closeButton })
+        {
+            btn.ForeColor = Primary;
+            btn.BackColor = Canvas;
+            btn.FlatAppearance.BorderColor = Rule;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        base.Dispose(disposing);
     }
 
     protected override CreateParams CreateParams
@@ -128,9 +174,12 @@ internal sealed class QuotaPanel : Form
     }
 
     public void Render(IReadOnlyDictionary<Provider, PanelEntry> state, bool busy, DateTimeOffset? checkedAt,
-        bool autoOrchestration, string? orchestrationStatus = null, IReadOnlyList<TakeoverItem>? takeovers = null)
+        bool autoOrchestration, string? orchestrationStatus = null, IReadOnlyList<TakeoverItem>? takeovers = null,
+        bool? modelBusy = null)
     {
         var scroll = -viewport.AutoScrollPosition.Y;
+        var modelsDisabled = modelBusy ?? busy;
+        ApplyChromeTheme();
         syncingToggle = true;
         orchestrationToggle.Checked = autoOrchestration;
         syncingToggle = false;
@@ -147,7 +196,7 @@ internal sealed class QuotaPanel : Form
         if (takeovers is { Count: > 0 })
             Add(details, TakeoverCard(takeovers));
         foreach (var provider in Enum.GetValues<Provider>())
-            Add(details, Card(provider, state[provider], busy));
+            Add(details, Card(provider, state[provider], busy, modelsDisabled));
         details.ResumeLayout(performLayout: true);
         if (Visible && !anchor.IsEmpty) Place(anchor);
         viewport.AutoScrollPosition = new Point(0, scroll);
@@ -207,7 +256,7 @@ internal sealed class QuotaPanel : Form
         return card;
     }
 
-    private Control Card(Provider provider, PanelEntry entry, bool busy)
+    private Control Card(Provider provider, PanelEntry entry, bool busy, bool modelsDisabled)
     {
         var card = Stack();
         card.BackColor = Surface;
@@ -222,7 +271,13 @@ internal sealed class QuotaPanel : Form
             if (row.Group is { Length: > 0 } name && name != group)
             {
                 group = name;
-                Add(card, Label(name, muted: true));
+                var displayGroup = row.GroupKind switch
+                {
+                    QuotaGroupKind.AntigravityGemini => $"{name} (A)",
+                    QuotaGroupKind.AntigravityCC => $"{name} (cc)",
+                    _ => name
+                };
+                Add(card, Label(displayGroup, muted: true));
             }
             var pair = Pair();
             var left = Stack();
@@ -249,7 +304,7 @@ internal sealed class QuotaPanel : Form
             Add(card, controls);
         }
         Add(card, new Panel { Height = 1, Dock = DockStyle.Top, BackColor = Rule, Margin = new Padding(0, 5, 0, 5) });
-        AddSelectors(card, provider, entry.Models, busy);
+        AddSelectors(card, provider, entry.Models, modelsDisabled);
         return card;
     }
 

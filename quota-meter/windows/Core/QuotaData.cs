@@ -7,8 +7,11 @@ namespace AiQuota;
 
 public enum Provider { Codex, Antigravity, Gemini }
 
+public enum QuotaGroupKind { Standard, AntigravityGemini, AntigravityCC }
+
 public sealed record QuotaRow(string Window, double? Remaining, double? Count = null,
-    DateTimeOffset? Reset = null, string? ResetLabel = null, string? Group = null)
+    DateTimeOffset? Reset = null, string? ResetLabel = null, string? Group = null,
+    QuotaGroupKind GroupKind = QuotaGroupKind.Standard)
 {
     public string Display => Remaining is { } percent ? FormatPercent(percent)
         : Count?.ToString("0.##", CultureInfo.CurrentCulture) ?? "—";
@@ -24,6 +27,9 @@ public sealed record QuotaRow(string Window, double? Remaining, double? Count = 
 public sealed record QuotaReport(IReadOnlyList<QuotaRow> Rows, string? Status = null)
 {
     public double? Lowest => Rows.Select(row => row.Remaining).Min();
+    public double? LowestFor(QuotaGroupKind kind) =>
+        Rows.Where(row => row.GroupKind == kind).Select(row => row.Remaining).Min();
+    public bool HasGroup(QuotaGroupKind kind) => Rows.Any(row => row.GroupKind == kind);
     public static QuotaReport Unavailable(string status) => new([], status);
 }
 
@@ -172,7 +178,15 @@ public static partial class Catalogs
     public static ModelCatalog Agy(string output, Provider provider, string? savedId)
     {
         var identifiers = TerminalCodes().Replace(output, "").Split('\n')
-            .Select(line => line.Split('\t', 2)[0].Trim())
+            .Select(line =>
+            {
+                var trimmed = line.Trim();
+                if (trimmed.Length == 0) return "";
+                var tab = trimmed.IndexOf('\t');
+                if (tab >= 0) return trimmed[..tab].Trim();
+                var parts = trimmed.Split((char[]?)null, 2, StringSplitOptions.RemoveEmptyEntries);
+                return parts.Length > 0 ? parts[0] : "";
+            })
             .Where(ValidAgyId)
             .Where(id => provider != Provider.Gemini || id.StartsWith("gemini-", StringComparison.Ordinal))
             .Distinct(StringComparer.Ordinal).ToArray();
@@ -227,7 +241,11 @@ public static partial class QuotaParsers
         var rows = new List<QuotaRow>();
         foreach (var group in groups.Items())
         {
-            foreach (var bucket in group.Field("buckets").Items())
+            var groupName = group.Field("name").Text();
+            var buckets = group.Field("buckets").Items().ToArray();
+            var bucketIds = buckets.Select(bucket => bucket.Field("id").Text()?.ToLowerInvariant() ?? "").ToArray();
+            var groupKind = ClassifyAntigravityGroup(groupName, bucketIds);
+            foreach (var bucket in buckets)
             {
                 var fraction = bucket.Field("remaining_fraction").Number() ?? bucket.Field("remainingfraction").Number();
                 var count = bucket.Field("remaining_amount").Number() ?? bucket.Field("remainingamount").Number();
@@ -236,16 +254,31 @@ public static partial class QuotaParsers
                 if (count < 0) count = null;
                 if (reset <= now || (remaining is null && count is null)) continue;
                 var windowName = bucket.Field("window").Text();
-                var title = windowName?.ToLowerInvariant() switch
-                {
-                    "5h" => "5 小时",
-                    "weekly" => "每周",
-                    _ => bucket.Field("name").Text() ?? windowName ?? "额度"
-                };
-                rows.Add(new(title, remaining, count, reset, Group: group.Field("name").Text()));
+                var lowerWindow = windowName?.ToLowerInvariant();
+                var lowerId = bucket.Field("id").Text()?.ToLowerInvariant() ?? "";
+                var title = lowerWindow == "5h" || lowerId.EndsWith("-5h", StringComparison.Ordinal) ? "5 小时"
+                    : lowerWindow == "weekly" || lowerId.EndsWith("-weekly", StringComparison.Ordinal) ? "每周"
+                    : bucket.Field("name").Text() ?? windowName ?? "额度";
+                rows.Add(new(title, remaining, count, reset, Group: groupName, GroupKind: groupKind));
             }
         }
         return rows.Count == 0 ? QuotaReport.Unavailable("当前账号没有可读的 Antigravity 额度。") : new(rows);
+    }
+
+    private static QuotaGroupKind ClassifyAntigravityGroup(string? name, IReadOnlyList<string> bucketIds)
+    {
+        var lowerName = (name ?? "").ToLowerInvariant();
+        if (bucketIds.Any(id => id.StartsWith("3p-", StringComparison.Ordinal) || id.StartsWith("claude", StringComparison.Ordinal))
+            || lowerName.Contains("claude", StringComparison.Ordinal)
+            || lowerName.Contains("gpt", StringComparison.Ordinal)
+            || lowerName.Contains("third-party", StringComparison.Ordinal)
+            || lowerName.Contains("third party", StringComparison.Ordinal)
+            || lowerName.Contains("3p", StringComparison.Ordinal))
+            return QuotaGroupKind.AntigravityCC;
+        if (bucketIds.Any(id => id.StartsWith("gemini-", StringComparison.Ordinal))
+            || lowerName.Contains("gemini", StringComparison.Ordinal))
+            return QuotaGroupKind.AntigravityGemini;
+        return QuotaGroupKind.Standard;
     }
 
     [GeneratedRegex(@"\bcurrent usage\b|当前使用量|当前用量|目前用量|5\s*小时(?:用量|额度|限制)|\bweekly limit\b|每周(?:用量)?(?:限制|上限|额度)|周(?:限额|额度)", RegexOptions.IgnoreCase)]

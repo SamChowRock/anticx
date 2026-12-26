@@ -10,7 +10,9 @@ if (Test-Path -LiteralPath $toggle -PathType Leaf) {
 if (-not $enabled) {
     throw 'AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 调用。'
 }
-$agy = Get-Command agy.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$agyCandidates = @(Get-Command agy -CommandType Application -ErrorAction SilentlyContinue)
+$agy = $agyCandidates | Where-Object { $_.Source -like '*.exe' } | Select-Object -First 1
+if (-not $agy) { $agy = $agyCandidates | Select-Object -First 1 }
 $binary = if ($agy) { $agy.Source } else { Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
 if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Install and sign in to Antigravity CLI first.' }
 $default = Join-Path $prefDir 'antigravity-model'

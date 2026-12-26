@@ -71,7 +71,7 @@ public sealed partial class GeminiQuotaCache
         {
             int month = int.Parse(match.Groups["month"].Value, CultureInfo.InvariantCulture);
             int day = int.Parse(match.Groups["day"].Value, CultureInfo.InvariantCulture);
-            int year = date.Year + (date.Month == 12 && month == 1 ? 1 : 0);
+            int year = date.Year + (date.Month == 12 && month == 1 ? 1 : date.Month == 1 && month == 12 ? -1 : 0);
             if (month is < 1 or > 12 || day < 1 || day > DateTime.DaysInMonth(year, month)) return null;
             date = new DateOnly(year, month, day);
         }

@@ -30,7 +30,16 @@ function Install-AnticxDirectory {
         [IO.Directory]::Move($Staged, $Destination)
         $installed = $true
         if ($ValidateInstalled) { & $ValidateInstalled $Destination }
-        if ($backup) { Write-Host "Backup: $backup/previous" }
+        if ($backup) {
+            Write-Host "Backup: $backup/previous"
+            $staleBackups = Get-ChildItem -LiteralPath (Split-Path -Parent $Destination) -Directory -Filter '.anticx-backup-*' -Force |
+                Where-Object { $_.FullName -ne $backup } |
+                Sort-Object LastWriteTimeUtc -Descending |
+                Select-Object -Skip 1
+            foreach ($old in $staleBackups) {
+                try { Remove-Item -LiteralPath $old.FullName -Recurse -Force } catch {}
+            }
+        }
     }
     catch {
         if ($installed) { [IO.Directory]::Move($Destination, $Staged) }

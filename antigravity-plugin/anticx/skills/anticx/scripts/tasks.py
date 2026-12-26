@@ -233,8 +233,7 @@ def review_command(args, target: str, model: str | None, prompt: str, folder: Pa
         model = model or (pref.read_text(encoding="utf8").strip() if pref.is_file() else "")
         if not model.startswith("gemini-"):
             raise ValueError("请指定可用的 Gemini 模型或在「AI 额度」中选择 Gemini 默认模型。")
-    return t.build_agy_command(argparse.ArgumentParser(), env, model, prompt,
-                               timeout_seconds=args.timeout, review=True)
+    return t.build_agy_command(None, env, model, prompt, timeout_seconds=args.timeout, review=True)
 
 
 def review_worker() -> int:
@@ -310,6 +309,7 @@ def launch(args, root: Path, state: Path, parent: Record | None) -> Path:
         env.pop(k, None)
     cmd, selected = review_command(args, target, model, prompt, folder, env)
     require_enabled()
+    t.prune_stale_run_dirs(state)
     folder.mkdir(mode=0o700)
     payload = json.dumps({"cmd": cmd, "folder": str(folder)}, ensure_ascii=False).encode("utf8")
     worker = subprocess.Popen(

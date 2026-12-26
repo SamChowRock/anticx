@@ -183,10 +183,59 @@ esac
         native.unlink()
         self.check_transcript("cached", "LOCAL")
         self.check_transcript("agy", forbidden="LOCAL")
+        # Querying cached transcript preserves turn headings consistently across CLI and bridge.
+        (self.cache / "last-transcript.md").write_text(
+            "Worktree: " + json.dumps(str(self.repo)) + "\n"
+            "### Conversation Slice (Source: codex-native)\n\n"
+            "#### Initial User Goal\nfirst turn\n\n"
+            "#### Turn #2 (assistant)\nmatched NeedleValue here\nsecond line\n",
+            encoding="utf8",
+        )
+        cli_q = self.command(sys.executable, CLI, "transcript", "--source", "cached", "--query", "NeedleValue").stdout
+        self.assertIn("### Conversation Slice", cli_q)
+        self.assertIn("#### Turn #2 (assistant)", cli_q)
+        self.assertIn("second line", cli_q)
+        for bridge in BRIDGES:
+            req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "read_handoff_transcript", "arguments": {"source": "cached", "query": "NeedleValue"}}}
+            out = json.loads(self.command("node", bridge, data=json.dumps(req) + "\n").stdout)["result"]["content"][0]["text"]
+            self.assertIn("### Conversation Slice", out)
+            self.assertIn("#### Turn #2 (assistant)", out)
+            self.assertIn("second line", out)
         moved = self.base / "renamed"
         self.repo.rename(moved)
         self.repo = moved
         self.check_transcript("auto", forbidden="LOCAL")
+
+    def test_nested_repo_keeps_attribution_while_fingerprint_fails_closed(self):
+        nested = self.repo / "nested-repo"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=nested, env=self.env, check=True)
+        (nested / "inner.txt").write_text("inner")
+        # Strict worktree_fingerprint still fails closed on untracked nested repo directories.
+        self.assertIsNone(self.t.worktree_fingerprint(self.repo))
+        # Attribution baseline skips nested repo directory so normal file changes are still counted.
+        _, baseline = self.t.dirty_snapshot(self.repo, allow_submodules=True)
+        self.tracked.write_text("updated")
+        head = self.git("rev-parse", "HEAD")
+        touched = self.t.collect_touched_files(self.repo, head, head, baseline)
+        self.assertEqual(touched, ["file with space"])
+
+    def test_prune_stale_run_dirs_preserves_active_and_recent(self):
+        state = self.base / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        old_dir = state / ("a" * 32)
+        recent_dir = state / ("b" * 32)
+        active_dir = state / ("c" * 32)
+        for d in (old_dir, recent_dir, active_dir):
+            d.mkdir()
+        (old_dir / "run.json").write_text(json.dumps({"id": old_dir.name, "completed_at": "2020-01-01T00:00:00Z"}))
+        (recent_dir / "run.json").write_text(json.dumps({"id": recent_dir.name, "completed_at": self.t.utc_now_iso()}))
+        (active_dir / "run.json").write_text(json.dumps({"id": active_dir.name, "pid": os.getpid()}))
+        self.t.prune_stale_run_dirs(state, max_age_seconds=3600)
+        self.assertFalse(old_dir.exists())
+        self.assertTrue(recent_dir.exists())
+        self.assertTrue(active_dir.exists())
 
     def test_legacy_unverified_session_is_not_resumed(self):
         ledger = {"worktree":str(self.repo), "sessions":{"agy":{"session_id":"stale"}}}

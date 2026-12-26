@@ -122,6 +122,23 @@ echo '{"event":"result","result":{"response":"test response"}}'
         self.assertIn("review",log)
 
     @unittest.skipUnless(os.name == "posix", "fixture uses sh")
+    def test_gemini_ansi_spaced_models_and_clean_unavailable_error(self):
+        (self.home / "gemini-model").write_text("gemini-test")
+        self.fake_cli(r"""
+if [ "$1" = models ]; then
+  printf '\033[32mgemini-test\033[0m   Gemini Test Model\n'
+  exit 0
+fi
+echo '{"event":"result","result":{"response":"ansi ok"}}'
+""")
+        row = self.record("ask", "gemini", "check", "--follow")
+        self.assertEqual(row["answer"], "ansi ok")
+        bad = self.task("ask", "gemini", "check", "--model", "gemini-missing", check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("AntiCX:", bad.stderr)
+        self.assertNotIn("usage:", bad.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses sh")
     def test_cancel_both_kinds(self):
         self.fake_cli("""
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"working"}}'

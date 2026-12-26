@@ -108,6 +108,7 @@ final class QuotaStore: ObservableObject {
 
     @Published private(set) var readings: [Provider: Reading] = [:]
     @Published private(set) var refreshing = false
+    @Published private(set) var loadingModels = false
     @Published private(set) var checkedAt: Date?
     @Published private(set) var copiedLogin = false
     @Published private(set) var codexModels = ModelCatalog()
@@ -199,11 +200,19 @@ final class QuotaStore: ObservableObject {
     func refresh() {
         guard !refreshing, !savingCodexModel, !openingGemini else { return }
         refreshing = true
+        loadingModels = true
         autoOrchestration = AutoOrchestration.isEnabled()
         pollTakeovers()
         Task {
-            let codexCatalog = Task.detached { CodexModels.read() }
-            let agyCatalog = Task.detached { AgyModels.read() }
+            let modelsTask = Task { @MainActor in
+                async let codexCatalog = Task.detached { CodexModels.read() }.value
+                async let agyCatalog = Task.detached { AgyModels.read() }.value
+                let (codexResult, agyResult) = await (codexCatalog, agyCatalog)
+                codexModels = codexResult
+                agyModels = agyResult
+                loadingModels = false
+                onUpdate?()
+            }
             await withTaskGroup(of: (Provider, Reading).self) { group in
                 for provider in Provider.allCases {
                     group.addTask { (provider, provider.read()) }
@@ -213,8 +222,7 @@ final class QuotaStore: ObservableObject {
                     onUpdate?()
                 }
             }
-            codexModels = await codexCatalog.value
-            agyModels = await agyCatalog.value
+            await modelsTask.value
             checkedAt = .now
             refreshing = false
             onUpdate?()
@@ -233,7 +241,7 @@ final class QuotaStore: ObservableObject {
     }
 
     private func saveCodex(model: String? = nil, effort: String? = nil) {
-        guard !refreshing, !savingCodexModel else { return }
+        guard !loadingModels, !savingCodexModel else { return }
         savingCodexModel = true
         Task {
             let saved = await Task.detached {
@@ -263,13 +271,13 @@ final class QuotaStore: ObservableObject {
     func selectAgyModel(_ model: String?, for route: AgyRoute) {
         let catalog = catalog(for: route)
         let option = catalog.options.first { $0.id == model }
-        guard !refreshing, model != catalog.selected, model == nil || option != nil else { return }
+        guard !loadingModels, model != catalog.selected, model == nil || option != nil else { return }
         saveAgy(route, model: model, effort: option?.effectiveEffort(catalog.effort))
     }
 
     func selectAgyEffort(_ effort: String, for route: AgyRoute) {
         let catalog = catalog(for: route)
-        guard !refreshing, let model = catalog.selectedOption, effort != catalog.effort,
+        guard !loadingModels, let model = catalog.selectedOption, effort != catalog.effort,
               model.efforts.contains(effort) else { return }
         saveAgy(route, model: model.id, effort: effort)
     }
@@ -962,7 +970,7 @@ private struct QuotaPopover: View {
             .labelsHidden()
             .controlSize(.small)
             .frame(maxWidth: 173)
-            .disabled(store.refreshing || saving || efforts.isEmpty)
+            .disabled(store.loadingModels || saving || efforts.isEmpty)
         }
     }
 
@@ -1001,7 +1009,7 @@ private struct QuotaPopover: View {
                 .labelsHidden()
                 .controlSize(.small)
                 .frame(maxWidth: 173)
-                .disabled(store.refreshing || saving || (catalog.options.isEmpty && !(canClear && catalog.selected != nil)))
+                .disabled(store.loadingModels || saving || (catalog.options.isEmpty && !(canClear && catalog.selected != nil)))
             }
             if let message = catalog.message {
                 Text(message).font(.caption).foregroundStyle(.secondary)

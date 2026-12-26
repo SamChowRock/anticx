@@ -29,6 +29,13 @@ try {
                 $backup = Join-Path $release ("AIQuotaMeter-$Runtime-" + [guid]::NewGuid().ToString('N') + '.backup.zip')
                 [IO.File]::Replace($tmp, $archive, $backup)
                 Write-Host "Backup: $backup"
+                $staleArchives = Get-ChildItem -LiteralPath $release -File -Filter "AIQuotaMeter-$Runtime-*.backup.zip" |
+                    Where-Object { $_.FullName -ne $backup } |
+                    Sort-Object LastWriteTimeUtc -Descending |
+                    Select-Object -Skip 1
+                foreach ($old in $staleArchives) {
+                    try { Remove-Item -LiteralPath $old.FullName -Force } catch {}
+                }
             } else {
                 [IO.File]::Move($tmp, $archive)
             }

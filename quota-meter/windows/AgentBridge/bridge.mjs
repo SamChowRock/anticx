@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import {
   appendFileSync,
@@ -14,7 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -29,12 +29,12 @@ const NOISE_TAG_RE =
 
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const KNOWN_TOKEN_RE =
-  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:hf|npm)_[A-Za-z0-9]{20,})\b/g;
+  /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|glpat-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|ya29\.[0-9A-Za-z._-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:hf|npm)_[A-Za-z0-9]{20,})\b/g;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 const BEARER_RE = /(\b(?:authorization\s*[:=]\s*)?bearer\s+)([A-Za-z0-9\-._~+/]{16,}=*)/gi;
 const CREDENTIAL_URL_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\s:@]+:)([^@\s/]{4,})(@)/g;
 const SECRET_ASSIGN_RE =
-  /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|CLIENT_SECRET|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*[:=]\s*["']?)([^\s"',;]{8,})(["']?)/gi;
+  /\b([A-Z0-9_-]*(?:API[-_]?KEY|CLIENT[-_]?SECRET|ACCESS[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?TOKEN|REFRESH[-_]?TOKEN|AUTH[-_]?TOKEN|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_-]*["']?\s*[:=]\s*["']?)([^\s"',;\}]{8,})(["']?)/gi;
 const SAFE_PLACEHOLDER_PREFIXES = ["<", "[", "$", "{", "/", "./", "../", "YOUR_", "EXAMPLE"];
 
 function redactSecrets(text) {
@@ -555,13 +555,15 @@ function parseAgyTranscript(filePath, expectedRoot = null) {
 
   let sessionId = null;
   let cursor = dirname(filePath);
-  for (let depth = 0; depth < 5; depth += 1) {
+  while (cursor) {
     const base = cursor.split(/[/\\]/).pop() || "";
     if (UUID_EXACT_RE.test(base)) {
       sessionId = base;
       break;
     }
-    cursor = dirname(cursor);
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
   }
 
   const turns = [];
@@ -642,6 +644,44 @@ function formatTranscriptBudget(turns, { sourceLabel, sessionId, maxChars = 1200
   return blocks.join("").trim();
 }
 
+function resolveStateDir() {
+  if (process.env.ANTICX_STATE_DIR) {
+    return resolve(process.env.ANTICX_STATE_DIR);
+  }
+  const uidSuffix = typeof process.getuid === "function" ? String(process.getuid()) : process.env.USERNAME || "user";
+  return join(tmpdir(), `agentbridge-takeovers-${uidSuffix}`);
+}
+
+function loadSessionLedger(root) {
+  const scope = createHash("sha256").update(Buffer.from(root, "utf8")).digest("hex").slice(0, 24);
+  const candidates = [
+    join(resolveStateDir(), `${scope}-sessions.json`),
+    join(root, ANTICX_DIR, "sessions.json"),
+  ];
+  for (const candidate of candidates) {
+    const data = readJsonSafe(candidate);
+    if (data && data.sessions && typeof data.sessions === "object" && matchesWorktree(root, data.worktree)) {
+      return data;
+    }
+  }
+  return null;
+}
+
+function filterCachedTranscript(text, query) {
+  const needle = query.toLowerCase();
+  if (text.includes("\n#### ")) {
+    const parts = text.split("\n#### ");
+    const header = parts[0].trimStart().startsWith("### ") ? parts[0] : "";
+    const turns = parts.slice(1).filter((chunk) => chunk.toLowerCase().includes(needle)).map((chunk) => `#### ${chunk}`);
+    if (turns.length) {
+      return `${header ? `${header}\n\n` : ""}${turns.join("\n\n")}`;
+    }
+    return `No cached turns matched query: ${JSON.stringify(query)}`;
+  }
+  const lines = text.split(/\r?\n/).filter((ln) => ln.toLowerCase().includes(needle));
+  return lines.length ? lines.join("\n") : `No cached turns matched query: ${JSON.stringify(query)}`;
+}
+
 function readHandoffTranscript(root, args) {
   const source = args.source || "auto";
   const maxChars = Math.max(500, Math.min(Number(args.max_chars) || 12000, 48000));
@@ -660,8 +700,7 @@ function readHandoffTranscript(root, args) {
       }
       let text = redactSecrets(raw.slice(end + 1));
       if (query) {
-        const chunks = text.split("\n#### ").filter((p) => p.toLowerCase().includes(query.toLowerCase()));
-        text = chunks.length ? chunks.join("\n#### ") : `No cached turns matched query: ${JSON.stringify(query)}`;
+        text = filterCachedTranscript(text, query);
       }
       return { source: "cached", session_id: null, transcript: text.slice(0, maxChars) };
     } catch {
@@ -731,10 +770,10 @@ function readHandoffTranscript(root, args) {
         }
       }
     } else if (kind === "last_run") {
-      const ledger = readJsonSafe(join(root, ANTICX_DIR, "sessions.json"));
+      const ledger = loadSessionLedger(root);
       const runDir = ledger?.last_handoff?.run_dir;
       const target = ledger?.last_handoff?.target;
-      if (!matchesWorktree(root, ledger?.worktree) || !["codex", "agy"].includes(target)) continue;
+      if (!ledger || !["codex", "agy"].includes(target)) continue;
       if (typeof runDir === "string" && isAbsolute(runDir) && existsSync(runDir)) {
         const run = readJsonSafe(join(runDir, "run.json"));
         if (run?.target !== target || !matchesWorktree(root, run.worktree)) continue;
@@ -1420,7 +1459,13 @@ realStdin.on("end", () => {
 
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
   process.on(signal, () => {
-    upstreamShutdown();
-    if (!upstreamMcpPath) process.exit(0);
+    try {
+      upstreamShutdown();
+    } catch {}
+    if (!upstreamMcpPath) {
+      process.exit(0);
+    }
+    upstreamInput.end();
+    setTimeout(() => process.exit(0), 1000).unref();
   });
 }
