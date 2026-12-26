@@ -53,7 +53,7 @@ struct GeminiQuotaChecks {
         precondition(cache.merge(unavailable, now: now).groups.isEmpty)
 
         precondition(Provider.allCases == [.codex, .antigravity, .gemini])
-        precondition(MenuBarEntry.entries(from: [:]).map(\.code) == ["Cx", "A", "cc", "G"])
+        precondition(MenuBarEntry.entries(from: [:]).map(\.code) == ["Cx", "A", "G"])
 
         let feedURL = directory.appendingPathComponent("active-takeovers.json")
         try Data("""

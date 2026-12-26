@@ -174,13 +174,6 @@ struct MenuBarEntry: Sendable, Identifiable {
                 weeklyRemaining: agy?.antigravityGeminiGroup?.weeklyRemaining
             ),
             MenuBarEntry(
-                code: "cc",
-                title: "Antigravity Claude",
-                summary: agy?.antigravityCCSummary ?? "—",
-                primaryRemaining: agy?.antigravityCCGroup?.primaryRemaining,
-                weeklyRemaining: agy?.antigravityCCGroup?.weeklyRemaining
-            ),
-            MenuBarEntry(
                 code: "G",
                 title: "Gemini",
                 summary: readings[.gemini]?.menuBarSummary ?? "—",

@@ -526,7 +526,7 @@ private enum MenuBarRenderer {
         }
     }
 
-    // 方案一：双行堆叠（上行浅色小代号 + 下行 5h 真实百分比，4 列工整对齐）
+    // 方案一：双行堆叠（上行浅色小代号 + 下行 5h 真实百分比，各列工整对齐）
     private static func makeStackedImage(entries: [MenuBarEntry]) -> NSImage {
         let isTemplate = !hasAnyAlert(entries)
         let codeFont = NSFont.systemFont(ofSize: 7.5, weight: .medium)
