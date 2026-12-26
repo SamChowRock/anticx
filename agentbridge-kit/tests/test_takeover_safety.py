@@ -285,3 +285,119 @@ esac
             out = self.command("node", bridge, data=json.dumps(req)+"\n").stdout
             self.assertNotIn("FOREIGN", out)
             self.assertIn("LOCAL", out)
+
+    def test_relevance_scoring_retains_middle_constraints_errors_and_focus_files(self):
+        self.tracked.write_text("changed-content")
+        events = [
+            {"type": "session_meta", "payload": {"cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "INITIAL_GOAL: refactor payment flow"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "ok"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "MIDDLE_CONSTRAINT: 不要修改 file with space 的导出签名"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "MIDDLE_ERROR: Traceback AssertionError: order total mismatch"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "好的"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "NOISE_TURN_6"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "继续"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "NOISE_TURN_8"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "ok"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "NOISE_TURN_10"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "RECENT_USER_TURN"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "RECENT_ASSISTANT_TURN"}},
+        ]
+        self.log("codex", *events)
+        cli_out = self.command(sys.executable, CLI, "transcript", "--source", "codex", "--tail-turns", "6").stdout
+        self.assertIn("INITIAL_GOAL", cli_out)
+        self.assertIn("MIDDLE_CONSTRAINT", cli_out)
+        self.assertIn("MIDDLE_ERROR", cli_out)
+        self.assertIn("RECENT_ASSISTANT_TURN", cli_out)
+        self.assertNotIn("NOISE_TURN_6", cli_out)
+        for bridge in BRIDGES:
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_handoff_transcript", "arguments": {"source": "codex", "tail_turns": 6}},
+            }
+            out = json.loads(self.command("node", bridge, data=json.dumps(req) + "\n").stdout)["result"]["content"][0]["text"]
+            self.assertIn("INITIAL_GOAL", out)
+            self.assertIn("MIDDLE_CONSTRAINT", out)
+            self.assertIn("MIDDLE_ERROR", out)
+            self.assertIn("RECENT_ASSISTANT_TURN", out)
+            self.assertNotIn("NOISE_TURN_6", out)
+
+    def test_detect_quota_scopes_to_worktree_and_identifies_429(self):
+        # Must fail closed when auto-orchestration is off.
+        (self.base / "auto-orchestration").write_text("off")
+        gated = self.command(sys.executable, CLI, "detect-quota", check=False)
+        self.assertEqual(gated.returncode, 2)
+        (self.base / "auto-orchestration").write_text("on")
+
+        # Foreign worktree 429 must be ignored.
+        self.log(
+            "codex",
+            {"type": "session_meta", "payload": {"cwd": str(self.base)}},
+            {"type": "turn.failed", "error": {"message": "HTTP 429 rate_limit_exceeded"}},
+        )
+        foreign = json.loads(self.command(sys.executable, CLI, "detect-quota").stdout)
+        self.assertFalse(foreign["quota_exhausted"])
+        self.assertEqual(foreign["source"], "none")
+
+        # Discussing HTTP 429 / rate_limit.py in prose must NOT be flagged as quota exhaustion.
+        self.log(
+            "codex",
+            {"type": "session_meta", "payload": {"cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "fix HTTP 429 in rate_limit.py"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "Updated rate_limit.py to return 429 Too Many Requests"}},
+        )
+        prose = json.loads(self.command(sys.executable, CLI, "detect-quota").stdout)
+        self.assertFalse(prose["quota_exhausted"])
+
+        # Matching worktree trailing 429 is detected and suggests opposite agent.
+        self.log(
+            "codex",
+            {"type": "session_meta", "payload": {"cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "continue"}},
+            {"type": "turn.failed", "error": {"message": "HTTP 429 rate_limit_exceeded"}},
+        )
+        local = json.loads(self.command(sys.executable, CLI, "detect-quota").stdout)
+        self.assertTrue(local["quota_exhausted"])
+        self.assertEqual(local["source"], "codex")
+        self.assertEqual(local["suggested_target"], "agy")
+        self.assertIn("429", local["evidence"])
+
+        # Historical 429 followed by a recovered turn must NOT remain flagged.
+        self.log(
+            "codex",
+            {"type": "session_meta", "payload": {"cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "continue"}},
+            {"type": "turn.failed", "error": {"message": "HTTP 429 rate_limit_exceeded"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "retry after reset"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "All tests pass now."}},
+        )
+        recovered = json.loads(self.command(sys.executable, CLI, "detect-quota").stdout)
+        self.assertFalse(recovered["quota_exhausted"])
+        self.assertIsNone(recovered["suggested_target"])
+
+    def test_focus_file_boundary_and_initial_goal_offset(self):
+        # Bare extensionless filename 'source' must not match prose "open source", only explicit path/code delimiters.
+        self.assertFalse(self.t.matches_focus_file("this is an open source library for the user", "source"))
+        self.assertTrue(self.t.matches_focus_file("updated `./source` and verified", "source"))
+
+        # Initial User Goal heading still applies when turn 0 is an assistant greeting (first_user_idx == 1).
+        self.log(
+            "codex",
+            {"type": "session_meta", "payload": {"cwd": str(self.repo)}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "Welcome!"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "REAL_INITIAL_GOAL"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "Working on it."}},
+        )
+        cli_out = self.command(sys.executable, CLI, "transcript", "--source", "codex").stdout
+        self.assertIn("#### Initial User Goal\nREAL_INITIAL_GOAL", cli_out)
+        for bridge in BRIDGES:
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "read_handoff_transcript", "arguments": {"source": "codex"}},
+            }
+            out = json.loads(self.command("node", bridge, data=json.dumps(req) + "\n").stdout)["result"]["content"][0]["text"]
+            self.assertIn("#### Initial User Goal\nREAL_INITIAL_GOAL", out)

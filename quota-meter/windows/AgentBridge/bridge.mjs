@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -24,6 +24,13 @@ const UUID_RE = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[
 const UUID_EXACT_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const DECISION_ID_RE = /^(D-\d{3,})\s*[:：\-]\s*([\s\S]+)$/;
 const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/;
+const TRANSCRIPT_ERROR_RE =
+  /(?:traceback|assertionerror|exception|syntaxerror|typeerror|valueerror|runtimeerror|panic:|segfault|\bfailed\b|\berror:|exit code [1-9]|non-zero|报错|失败|异常)/i;
+const TRANSCRIPT_CONSTRAINT_RE =
+  /(?:不要|别改|别动|必须|务必|改为|改成|保留|记住|注意|约束|决定|方案|避免|\bdon't\b|\bdo not\b|\bmust\b|\bnever\b|\binstead\b|\bavoid\b|\bkeep\b|\bconstraint\b|\bdecision\b)/i;
+const TRANSCRIPT_CODE_REF_RE = /(?:`[^`\n]{2,}`|\bD-\d{3,}\b|[\w./-]+\.[a-zA-Z0-9]{1,6}:\d+)/;
+const TRANSCRIPT_BOILERPLATE_RE =
+  /^(?:ok|okay|yes|no|sure|thanks|thank you|got it|continue|proceed|lgtm|好的|好|行|嗯|收到|继续|明白|可以|谢谢)[!！。.,，\s]*$/i;
 const NOISE_TAG_RE =
   /<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context|SYSTEM_MESSAGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|environment_context|SYSTEM_MESSAGE)>/g;
 
@@ -601,9 +608,107 @@ function parseAgyTranscript(filePath, expectedRoot = null) {
   return matched ? { sessionId, turns } : { sessionId: null, turns: [] };
 }
 
-function formatTranscriptBudget(turns, { sourceLabel, sessionId, maxChars = 12000, tailTurns = 10, query = null }) {
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function collectWorktreeFocusFiles(root, limit = 40) {
+  try {
+    const raw = execFileSync(
+      "git",
+      ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=all"],
+      {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 5000,
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    const entries = raw.split("\0");
+    const files = [];
+    const seen = new Set();
+    const addCandidate = (rel) => {
+      if (!rel || rel === ANTICX_DIR || rel.startsWith(`${ANTICX_DIR}/`)) return;
+      if (!seen.has(rel) && files.length < limit) {
+        seen.add(rel);
+        files.push(rel);
+      }
+    };
+    for (let i = 0; i < entries.length && files.length < limit; i += 1) {
+      const entry = entries[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const rel = entry.slice(3);
+      addCandidate(rel);
+      if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+        if (i + 1 < entries.length) {
+          i += 1;
+          addCandidate(entries[i]);
+        }
+      }
+    }
+    return files;
+  } catch {
+    return [];
+  }
+}
+
+function matchesFocusFile(lowerText, rel) {
+  const relL = String(rel || "").toLowerCase();
+  if (relL.includes("/")) {
+    const pat = new RegExp(`(?<![a-z0-9_.-])${escapeRegExp(relL)}(?![a-z0-9_])`);
+    if (pat.test(lowerText)) return true;
+  }
+  const baseL = basename(rel).toLowerCase();
+  if (!baseL) return false;
+  const hasDistinctiveChar = baseL.includes(".") || /[^\x00-\x7f]|[\d _-]/.test(baseL);
+  if (hasDistinctiveChar) {
+    if (baseL.length < 3) return false;
+    return new RegExp(`(?<![a-z0-9_])${escapeRegExp(baseL)}(?![a-z0-9_])`).test(lowerText);
+  }
+  if (baseL.length < 4) return false;
+  return new RegExp(`[\\\`'".\\\\/]${escapeRegExp(baseL)}(?:[\\\`'"\\\\/:.,;\\s)\\]}]|$)`).test(lowerText);
+}
+
+function scoreTranscriptTurn(role, text, focusFiles = []) {
+  const stripped = String(text || "").trim();
+  if (!stripped) return -5;
+  if (TRANSCRIPT_BOILERPLATE_RE.test(stripped)) return -4;
+
+  let score = 0;
+  const lower = stripped.toLowerCase();
+  if (Array.isArray(focusFiles) && focusFiles.length) {
+    let fileHits = 0;
+    for (const rel of focusFiles) {
+      if (matchesFocusFile(lower, rel)) {
+        fileHits += 1;
+        if (fileHits >= 3) break;
+      }
+    }
+    score += fileHits * 4;
+  }
+
+  if (TRANSCRIPT_ERROR_RE.test(stripped)) score += 5;
+  if (TRANSCRIPT_CONSTRAINT_RE.test(stripped)) score += role === "user" ? 5 : 2;
+  if (TRANSCRIPT_CODE_REF_RE.test(stripped)) score += 2;
+
+  if (score === 0) {
+    if (stripped.length < 24) score -= 2;
+    else if (role === "assistant" && stripped.length > 3000) score -= 2;
+  }
+  return score;
+}
+
+function formatTranscriptBudget(
+  turns,
+  { sourceLabel, sessionId, maxChars = 12000, tailTurns = 10, query = null, focusFiles = [] },
+) {
   if (!turns.length) return "";
   const header = sessionId ? `Source: ${sourceLabel} | Session: ${sessionId}` : `Source: ${sourceLabel}`;
+
+  let firstUserIdx = turns.findIndex(([role]) => role === "user");
+  if (firstUserIdx < 0) firstUserIdx = 0;
+  const turnScores = new Map();
 
   let selected = [];
   if (query) {
@@ -619,23 +724,75 @@ function formatTranscriptBudget(turns, { sourceLabel, sessionId, maxChars = 1200
     if (!indices.length) return `(${header}) No transcript turns matched query: ${JSON.stringify(query)}`;
     selected = indices.map((idx) => [idx, turns[idx][0], turns[idx][1]]);
   } else {
-    let firstUserIdx = turns.findIndex(([role]) => role === "user");
-    if (firstUserIdx < 0) firstUserIdx = 0;
-    const tailStart = Math.max(0, turns.length - Math.max(1, tailTurns));
-    const indices = firstUserIdx < tailStart ? [firstUserIdx] : [];
-    for (let i = tailStart; i < turns.length; i += 1) indices.push(i);
+    const totalSlots = Math.max(1, tailTurns);
+    let indices = [];
+    if (turns.length <= totalSlots + 1) {
+      const tailStart = Math.max(0, turns.length - totalSlots);
+      if (firstUserIdx < tailStart) indices.push(firstUserIdx);
+      for (let i = tailStart; i < turns.length; i += 1) indices.push(i);
+    } else {
+      const recentKeep = Math.min(Math.max(2, Math.floor(totalSlots / 2)), totalSlots);
+      const tailStart = Math.max(0, turns.length - recentKeep);
+      const extraSlots = Math.max(0, totalSlots - recentKeep);
+
+      const chosen = new Set();
+      for (let i = tailStart; i < turns.length; i += 1) chosen.add(i);
+      if (firstUserIdx < tailStart) chosen.add(firstUserIdx);
+
+      const middleCandidates = [];
+      for (let i = firstUserIdx + 1; i < tailStart; i += 1) {
+        if (!chosen.has(i)) middleCandidates.push(i);
+      }
+      const scoredMiddle = [];
+      for (const idx of middleCandidates) {
+        const sc = scoreTranscriptTurn(turns[idx][0], turns[idx][1], focusFiles);
+        turnScores.set(idx, sc);
+        if (sc > 0) scoredMiddle.push([sc, idx]);
+      }
+      scoredMiddle.sort((a, b) => (b[0] !== a[0] ? b[0] - a[0] : b[1] - a[1]));
+      for (const [, idx] of scoredMiddle.slice(0, extraSlots)) chosen.add(idx);
+
+      let remainingSlots = extraSlots - Math.min(extraSlots, scoredMiddle.length);
+      if (remainingSlots > 0) {
+        for (let k = middleCandidates.length - 1; k >= 0 && remainingSlots > 0; k -= 1) {
+          const idx = middleCandidates[k];
+          if (!chosen.has(idx)) {
+            chosen.add(idx);
+            remainingSlots -= 1;
+          }
+        }
+      }
+      indices = Array.from(chosen).sort((a, b) => a - b);
+    }
     selected = indices.map((idx) => [idx, turns[idx][0], turns[idx][1]]);
   }
 
-  const perTurnCap = Math.max(600, Math.floor(maxChars / Math.max(2, selected.length)));
   const blocks = [`### Conversation Slice (${header})`];
   let used = blocks[0].length;
 
+  const weights = selected.map(([idx, role, txt]) => {
+    if (query) return 1.0;
+    let sc = turnScores.get(idx);
+    if (sc === undefined) {
+      sc = scoreTranscriptTurn(role, txt, focusFiles);
+      turnScores.set(idx, sc);
+    }
+    if (idx === firstUserIdx || idx === turns.length - 1 || sc >= 4) return 1.5;
+    if (sc < 0) return 0.6;
+    return 1.0;
+  });
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || selected.length;
+  const usableBudget = Math.max(800, maxChars - used - selected.length * 32);
+  const singleTurnCeiling = Math.max(600, Math.floor(maxChars * 0.45));
+
   for (let pos = 0; pos < selected.length; pos += 1) {
     const [idx, role, txt] = selected[pos];
-    const label = pos === 0 && !query && role === "user" && idx === 0 ? "Initial User Goal" : `Turn #${idx + 1} (${role})`;
+    const label =
+      !query && role === "user" && idx === firstUserIdx ? "Initial User Goal" : `Turn #${idx + 1} (${role})`;
     const remaining = maxChars - used - label.length - 16;
     if (remaining <= 80) break;
+    const weightedCap = Math.floor(usableBudget * (weights[pos] / totalWeight));
+    const perTurnCap = Math.max(360, Math.min(singleTurnCeiling, weightedCap));
     const body = truncateMiddle(redactSecrets(txt), Math.min(perTurnCap, remaining));
     const block = `\n#### ${label}\n${body}\n`;
     blocks.push(block);
@@ -712,6 +869,7 @@ function readHandoffTranscript(root, args) {
     return readCached() || { source: "none", session_id: null, transcript: "" };
   }
 
+  const focusFiles = collectWorktreeFocusFiles(root);
   const order = source === "auto" ? ["codex", "agy", "last_run"] : [source];
   for (const kind of order) {
     if (kind === "codex") {
@@ -732,6 +890,7 @@ function readHandoffTranscript(root, args) {
               maxChars,
               tailTurns,
               query,
+              focusFiles,
             }),
           };
         }
@@ -764,6 +923,7 @@ function readHandoffTranscript(root, args) {
                 maxChars,
                 tailTurns,
                 query,
+                focusFiles,
               }),
             };
           }
@@ -790,6 +950,7 @@ function readHandoffTranscript(root, args) {
                 maxChars,
                 tailTurns,
                 query,
+                focusFiles,
               }),
             };
           }
@@ -846,6 +1007,7 @@ function readHandoffTranscript(root, args) {
                   maxChars,
                   tailTurns,
                   query,
+                  focusFiles,
                 }),
               };
             }
@@ -865,6 +1027,7 @@ function readHandoffTranscript(root, args) {
                   maxChars,
                   tailTurns,
                   query,
+                  focusFiles,
                 }),
               };
             }

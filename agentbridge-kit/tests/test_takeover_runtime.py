@@ -193,3 +193,163 @@ esac
         self.assertEqual(code, 124)
         time.sleep(4)
         self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses sh")
+    def test_quota_failure_records_suggestion_without_cascade_by_default(self):
+        run = self.run_cli("echo 'Error: HTTP 429 rate_limit_exceeded' >&2\nexit 1")
+        self.assertEqual(run["exit_code"], 1)
+        self.assertTrue(run.get("quota_exhausted"))
+        self.assertEqual(run.get("suggested_target"), "agy")
+        self.assertNotIn("cascaded_from", run)
+        item = json.loads(self.feed.read_text())["items"][0]
+        self.assertTrue(item.get("quota_exhausted"))
+        self.assertEqual(item.get("suggested_target"), "agy")
+        self.assertIn("额度不足", item["summary"])
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses sh")
+    def test_ordinary_business_429_failure_does_not_trigger_quota_cascade(self):
+        fake_codex = self.home / "dummy-codex"
+        fake_agy = self.home / "dummy-agy"
+        fake_codex.write_text("""#!/bin/sh
+echo codex >> "$HOME/biz_calls"
+echo 'AssertionError: expected 429 != 200 in rate_limit.py (diff @@ -429,7 +429,7)' >&2
+exit 1
+""")
+        fake_agy.write_text("#!/bin/sh\necho agy >> \"$HOME/biz_calls\"\n")
+        fake_codex.chmod(0o700)
+        fake_agy.chmod(0o700)
+        self.env.update(CODEX_BIN=str(fake_codex), AGY_BIN=str(fake_agy))
+        proc = subprocess.run(
+            [sys.executable, CLI, "--target", "codex", "--cascade-on-quota", "--follow"],
+            cwd=self.root,
+            env=self.env,
+            timeout=18,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        cmd = json.loads(proc.stdout.splitlines()[0])
+        run = json.loads((Path(cmd["result"]).parent / "run.json").read_text())
+        self.assertEqual((self.home / "biz_calls").read_text().splitlines(), ["codex"])
+        self.assertFalse(run.get("quota_exhausted"))
+        self.assertNotIn("cascaded_from", run)
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses sh")
+    def test_cascade_on_quota_repacks_and_hands_off_once(self):
+        tasks_cli = CLI.with_name("tasks.py")
+        custom_handoff = self.root / "docs/custom-handoff.md"
+        custom_handoff.parent.mkdir(parents=True, exist_ok=True)
+        custom_handoff.write_text("# Custom Handoff Plan\nKeep custom handoff path across cascade.\n")
+
+        fake_codex = self.home / "dummy-codex"
+        fake_agy = self.home / "dummy-agy"
+        fake_codex.write_text("""#!/bin/sh
+echo codex >> "$HOME/cascade_calls"
+echo partial_from_codex > source
+echo 'insufficient_quota: HTTP 429' >&2
+exit 1
+""")
+        fake_agy.write_text("""#!/bin/sh
+echo agy >> "$HOME/cascade_calls"
+echo "$*" > "$HOME/agy_last_args"
+echo finished_by_agy >> source
+if [ "$FAIL_AGY" = quota ]; then
+  echo 'quota_exceeded' >&2
+  exit 1
+fi
+if [ "$FAIL_AGY" = syntax ]; then
+  echo 'SyntaxError: unexpected token' >&2
+  exit 1
+fi
+echo '{"conversationId":"11111111-2222-3333-4444-555555555555","response":"FINAL_CASCADE_ANSWER"}'
+""")
+        fake_codex.chmod(0o700)
+        fake_agy.chmod(0o700)
+        self.env.update(CODEX_BIN=str(fake_codex), AGY_BIN=str(fake_agy))
+
+        # Case 1: Codex hits 429 after partial edit -> cascades once to Antigravity -> full downstream chain works
+        proc = subprocess.run(
+            [sys.executable, CLI, str(custom_handoff), "--target", "codex", "--cascade-on-quota", "--follow"],
+            cwd=self.root,
+            env=self.env,
+            timeout=18,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("FINAL_CASCADE_ANSWER", proc.stdout)
+        self.assertIn("docs/custom-handoff.md", (self.home / "agy_last_args").read_text())
+        cmd = json.loads(proc.stdout.splitlines()[0])
+        run = json.loads((Path(cmd["result"]).parent / "run.json").read_text())
+        self.assertEqual((self.home / "cascade_calls").read_text().splitlines(), ["codex", "agy"])
+        self.assertEqual(run["mode"], "quota_cascade")
+        self.assertEqual(run["from_agent"], "codex")
+        self.assertEqual(run["target"], "agy")
+        self.assertEqual(run["cascaded_from"], "codex")
+        self.assertEqual(run["cascaded_to"], "agy")
+        self.assertEqual(run["session_id"], "11111111-2222-3333-4444-555555555555")
+        self.assertFalse(run.get("quota_exhausted"))
+        self.assertIn("partial_from_codex", (self.root / "source").read_text())
+        self.assertIn("finished_by_agy", (self.root / "source").read_text())
+
+        feed_item = json.loads(self.feed.read_text())["items"][0]
+        self.assertEqual(feed_item["from_agent"], "codex")
+        self.assertEqual(feed_item["target"], "agy")
+
+        shown = subprocess.run(
+            [sys.executable, tasks_cli, "replay", run["id"][:12]],
+            cwd=self.root,
+            env=self.env,
+            timeout=10,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        self.assertIn("Codex → Antigravity", shown)
+        self.assertIn("FINAL_CASCADE_ANSWER", shown)
+
+        last_run_tx = subprocess.run(
+            [sys.executable, CLI, "transcript", "--source", "last_run"],
+            cwd=self.root,
+            env=self.env,
+            timeout=10,
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        self.assertIn("FINAL_CASCADE_ANSWER", last_run_tx)
+
+        # Case 2: Second leg fails with ordinary SyntaxError -> must NOT inherit first leg's 429 from stderr
+        (self.home / "cascade_calls").write_text("")
+        proc_syntax = subprocess.run(
+            [sys.executable, CLI, "--target", "codex", "--cascade-on-quota", "--follow"],
+            cwd=self.root,
+            env=dict(self.env, FAIL_AGY="syntax"),
+            timeout=18,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc_syntax.returncode, 1)
+        cmd_syn = json.loads(proc_syntax.stdout.splitlines()[0])
+        run_syn = json.loads((Path(cmd_syn["result"]).parent / "run.json").read_text())
+        self.assertEqual((self.home / "cascade_calls").read_text().splitlines(), ["codex", "agy"])
+        self.assertFalse(run_syn.get("quota_exhausted"))
+        self.assertNotIn("suggested_target", run_syn)
+
+        # Case 3: Both Codex and Antigravity hit 429 -> cascades at most once, no infinite loop
+        (self.home / "cascade_calls").write_text("")
+        env_both = dict(self.env, FAIL_AGY="quota")
+        proc2 = subprocess.run(
+            [sys.executable, CLI, "--target", "codex", "--cascade-on-quota", "--follow"],
+            cwd=self.root,
+            env=env_both,
+            timeout=18,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(proc2.returncode, 1, proc2.stdout + proc2.stderr)
+        cmd2 = json.loads(proc2.stdout.splitlines()[0])
+        run2 = json.loads((Path(cmd2["result"]).parent / "run.json").read_text())
+        self.assertEqual((self.home / "cascade_calls").read_text().splitlines(), ["codex", "agy"])
+        self.assertTrue(run2.get("quota_exhausted"))
+        self.assertEqual(run2.get("suggested_target"), "codex")

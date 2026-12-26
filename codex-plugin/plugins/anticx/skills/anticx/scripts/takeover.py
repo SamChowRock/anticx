@@ -62,6 +62,36 @@ QUOTA_ERROR_RE = re.compile(
     r"(?:insufficient_quota|quota[_\s-]*exceeded|rate[_\s-]*limit|too many requests|\b429\b|额度不足|配额已用尽)",
     re.IGNORECASE,
 )
+PROVIDER_QUOTA_ERROR_RE = re.compile(
+    r"(?:"
+    r"\binsufficient_quota\b"
+    r"|\bquota[_\s-]+exceeded\b"
+    r"|\brate[_\s-]*limit(?:[_\s-]+exceeded|\s+reached|\s+error)\b"
+    r"|\btoo many requests\b"
+    r"|\b(?:http|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*429\b"
+    r"|\b429\s+too many requests\b"
+    r"|\busage\s+limit(?:s)?\s+(?:reached|exceeded)\b"
+    r"|额度不足|配额已用尽|超出(?:使用|请求|额度)限制"
+    r")",
+    re.IGNORECASE,
+)
+PLAIN_ERROR_PREFIX_RE = re.compile(r"^(?:error|fatal|exception|failed|✗|×)\b", re.IGNORECASE)
+TRANSCRIPT_ERROR_RE = re.compile(
+    r"(?:traceback|assertionerror|exception|syntaxerror|typeerror|valueerror|runtimeerror|"
+    r"panic:|segfault|\bfailed\b|\berror:|exit code [1-9]|non-zero|报错|失败|异常)",
+    re.IGNORECASE,
+)
+TRANSCRIPT_CONSTRAINT_RE = re.compile(
+    r"(?:不要|别改|别动|必须|务必|改为|改成|保留|记住|注意|约束|决定|方案|避免|"
+    r"\bdon't\b|\bdo not\b|\bmust\b|\bnever\b|\binstead\b|\bavoid\b|\bkeep\b|\bconstraint\b|\bdecision\b)",
+    re.IGNORECASE,
+)
+TRANSCRIPT_CODE_REF_RE = re.compile(r"(?:`[^`\n]{2,}`|\bD-\d{3,}\b|[\w./-]+\.[a-zA-Z0-9]{1,6}:\d+)")
+TRANSCRIPT_BOILERPLATE_RE = re.compile(
+    r"^(?:ok|okay|yes|no|sure|thanks|thank you|got it|continue|proceed|lgtm|"
+    r"好的|好|行|嗯|收到|继续|明白|可以|谢谢)[!！。.,，\s]*$",
+    re.IGNORECASE,
+)
 RESUME_FALLBACK_ERROR_RE = re.compile(
     r"^(?:error:\s*)?(?:context_length_exceeded\b|(?:maximum )?context (?:length|window) (?:is |was )?exceeded\b|"
     r"prompt is too long\b|(?:session|conversation)(?: [\w.-]+)? not found\b|"
@@ -1091,6 +1121,109 @@ def truncate_middle(text: str, limit: int) -> str:
     return f"{text[:head_len].rstrip()}\n...[truncated]...\n{text[-max(1, tail_len):].lstrip()}"
 
 
+def collect_worktree_focus_files(root: Path, limit: int = 40) -> list[str]:
+    """Collect changed/untracked relative paths in the worktree for transcript relevance scoring."""
+    try:
+        res = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--ignore-submodules=all",
+            ],
+            cwd=root,
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    entries = res.stdout.split(b"\x00")
+    files: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(rel: str) -> None:
+        if not rel or rel == ANTICX_DIRNAME or rel.startswith(f"{ANTICX_DIRNAME}/"):
+            return
+        if rel not in seen and len(files) < limit:
+            seen.add(rel)
+            files.append(rel)
+
+    i = 0
+    while i < len(entries) and len(files) < limit:
+        raw = entries[i]
+        i += 1
+        if len(raw) < 4:
+            continue
+        status_xy = raw[:2]
+        rel = raw[3:].decode("utf-8", errors="replace")
+        _add_candidate(rel)
+        if status_xy[:1] in (b"R", b"C") or status_xy[1:2] in (b"R", b"C"):
+            if i < len(entries):
+                old_rel = entries[i].decode("utf-8", errors="replace")
+                i += 1
+                _add_candidate(old_rel)
+    return files
+
+
+def matches_focus_file(lower_text: str, rel: str) -> bool:
+    rel_l = rel.lower()
+    if "/" in rel_l:
+        pat = rf"(?<![a-z0-9_.-]){re.escape(rel_l)}(?![a-z0-9_])"
+        if re.search(pat, lower_text):
+            return True
+    base_l = Path(rel).name.lower()
+    if not base_l:
+        return False
+    has_distinctive_char = ("." in base_l) or any(
+        (not ch.isascii()) or ch.isdigit() or ch in " _-"
+        for ch in base_l
+    )
+    if has_distinctive_char:
+        if len(base_l) < 3:
+            return False
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(base_l)}(?![a-z0-9_])", lower_text))
+    if len(base_l) < 4:
+        return False
+    return bool(re.search(rf"[`'\".\\/]{re.escape(base_l)}(?:[`'\"\\/:.,;\s)\]}}]|$)", lower_text))
+
+
+def score_transcript_turn(role: str, text: str, focus_files: list[str] | None = None) -> int:
+    """Fast local rule-based relevance score for choosing high-signal middle turns."""
+    stripped = text.strip()
+    if not stripped:
+        return -5
+    if TRANSCRIPT_BOILERPLATE_RE.match(stripped):
+        return -4
+
+    score = 0
+    lower = stripped.lower()
+    if focus_files:
+        file_hits = 0
+        for rel in focus_files:
+            if matches_focus_file(lower, rel):
+                file_hits += 1
+                if file_hits >= 3:
+                    break
+        score += file_hits * 4
+
+    if TRANSCRIPT_ERROR_RE.search(stripped):
+        score += 5
+    if TRANSCRIPT_CONSTRAINT_RE.search(stripped):
+        score += 5 if role == "user" else 2
+    if TRANSCRIPT_CODE_REF_RE.search(stripped):
+        score += 2
+
+    if score == 0:
+        if len(stripped) < 24:
+            score -= 2
+        elif role == "assistant" and len(stripped) > 3000:
+            score -= 2
+    return score
+
+
 def format_transcript_budget(
     turns: list[tuple[str, str]],
     *,
@@ -1099,6 +1232,7 @@ def format_transcript_budget(
     max_chars: int = DEFAULT_TRANSCRIPT_BUDGET,
     tail_turns: int = DEFAULT_TAIL_TURNS,
     query: str | None = None,
+    focus_files: list[str] | None = None,
 ) -> str:
     if not turns:
         return ""
@@ -1107,6 +1241,9 @@ def format_transcript_budget(
     if session_id:
         header_parts.append(f"Session: {session_id}")
     header = " | ".join(header_parts)
+
+    first_user_idx = next((i for i, (r, _) in enumerate(turns) if r == "user"), 0)
+    turn_scores: dict[int, int] = {}
 
     if query:
         needle = query.lower()
@@ -1120,25 +1257,78 @@ def format_transcript_budget(
             return f"({header}) No transcript turns matched query: {query!r}"
         selected = [(idx, turns[idx][0], turns[idx][1]) for idx in matched_indices]
     else:
-        first_user_idx = next((i for i, (r, _) in enumerate(turns) if r == "user"), 0)
-        tail_start = max(0, len(turns) - max(1, tail_turns))
-        indices = [first_user_idx] if first_user_idx < tail_start else []
-        indices.extend(range(tail_start, len(turns)))
+        total_slots = max(1, tail_turns)
+        if len(turns) <= total_slots + 1:
+            tail_start = max(0, len(turns) - total_slots)
+            indices = [first_user_idx] if first_user_idx < tail_start else []
+            indices.extend(range(tail_start, len(turns)))
+        else:
+            recent_keep = min(max(2, total_slots // 2), total_slots)
+            tail_start = max(0, len(turns) - recent_keep)
+            extra_slots = max(0, total_slots - recent_keep)
+
+            chosen: set[int] = set(range(tail_start, len(turns)))
+            if first_user_idx < tail_start:
+                chosen.add(first_user_idx)
+
+            middle_candidates = [i for i in range(first_user_idx + 1, tail_start) if i not in chosen]
+            scored_middle: list[tuple[int, int]] = []
+            for idx in middle_candidates:
+                sc = score_transcript_turn(turns[idx][0], turns[idx][1], focus_files)
+                turn_scores[idx] = sc
+                if sc > 0:
+                    scored_middle.append((sc, idx))
+            scored_middle.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, idx in scored_middle[:extra_slots]:
+                chosen.add(idx)
+
+            # Backfill remaining slots with the most recent unselected middle turns
+            remaining_slots = extra_slots - min(extra_slots, len(scored_middle))
+            if remaining_slots > 0:
+                for idx in reversed(middle_candidates):
+                    if idx not in chosen:
+                        chosen.add(idx)
+                        remaining_slots -= 1
+                        if remaining_slots <= 0:
+                            break
+            indices = sorted(chosen)
+
         selected = [(idx, turns[idx][0], turns[idx][1]) for idx in indices]
 
-    per_turn_cap = max(600, max_chars // max(2, len(selected)))
     blocks: list[str] = [f"### Conversation Slice ({header})"]
     used = len(blocks[0])
+
+    weights: list[float] = []
+    for idx, role, txt in selected:
+        if query:
+            weights.append(1.0)
+            continue
+        sc = turn_scores.get(idx)
+        if sc is None:
+            sc = score_transcript_turn(role, txt, focus_files)
+            turn_scores[idx] = sc
+        if idx == first_user_idx or idx == len(turns) - 1 or sc >= 4:
+            weights.append(1.5)
+        elif sc < 0:
+            weights.append(0.6)
+        else:
+            weights.append(1.0)
+
+    total_weight = sum(weights) or float(len(selected))
+    usable_budget = max(800, max_chars - used - len(selected) * 32)
+    single_turn_ceiling = max(600, int(max_chars * 0.45))
 
     for pos, (idx, role, txt) in enumerate(selected):
         label = (
             "Initial User Goal"
-            if (pos == 0 and not query and role == "user" and idx == 0)
+            if (not query and role == "user" and idx == first_user_idx)
             else f"Turn #{idx + 1} ({role})"
         )
         remaining = max_chars - used - len(label) - 16
         if remaining <= 80:
             break
+        weighted_cap = int(usable_budget * (weights[pos] / total_weight))
+        per_turn_cap = max(360, min(single_turn_ceiling, weighted_cap))
         body = truncate_middle(redact_secrets(txt), min(per_turn_cap, remaining))
         block = f"\n#### {label}\n{body}\n"
         blocks.append(block)
@@ -1278,6 +1468,8 @@ def collect_transcript_for_worktree(
         else:
             order = ["codex", "agy", "last_run"]
 
+    focus_files = collect_worktree_focus_files(root)
+
     for item in order:
         if item == "codex":
             sid, turns, log_path = scan_codex_sessions(root)
@@ -1289,6 +1481,7 @@ def collect_transcript_for_worktree(
                     max_chars=max_chars,
                     tail_turns=tail_turns,
                     query=query,
+                    focus_files=focus_files,
                 )
                 return {
                     "source": "codex",
@@ -1307,6 +1500,7 @@ def collect_transcript_for_worktree(
                     max_chars=max_chars,
                     tail_turns=tail_turns,
                     query=query,
+                    focus_files=focus_files,
                 )
                 return {
                     "source": "agy",
@@ -1344,6 +1538,7 @@ def collect_transcript_for_worktree(
                         max_chars=max_chars,
                         tail_turns=tail_turns,
                         query=query,
+                        focus_files=focus_files,
                     )
                     return {
                         "source": "last_run",
@@ -1394,6 +1589,7 @@ def pack_worktree_context(
     test_output_path: Path | None = None,
     source_session_override: str | None = None,
     state_dir: Path | None = None,
+    update_outgoing_ledger: bool = True,
 ) -> dict[str, Any]:
     anticx_dir = ensure_anticx_dir(root)
     outgoing_agent = "codex" if target == "agy" else "agy"
@@ -1444,25 +1640,26 @@ def pack_worktree_context(
         atomic_write_text(anticx_dir / "last-transcript.md", f"{header}\n{transcript_slice}\n")
 
     ledger = refresh_ledger_from_previous_runs(root, load_session_ledger(root, state_dir))
-    outgoing_sid = source_session_override or (
-        transcript_info.get("session_id") if transcript_info.get("source") == outgoing_agent else None
-    )
-    if not outgoing_sid:
-        if outgoing_agent == "codex":
-            outgoing_sid, _, _ = scan_codex_sessions(root)
-        else:
-            outgoing_sid, _, _ = scan_agy_sessions(root)
+    if update_outgoing_ledger:
+        outgoing_sid = source_session_override or (
+            transcript_info.get("session_id") if transcript_info.get("source") == outgoing_agent else None
+        )
+        if not outgoing_sid:
+            if outgoing_agent == "codex":
+                outgoing_sid, _, _ = scan_codex_sessions(root)
+            else:
+                outgoing_sid, _, _ = scan_agy_sessions(root)
 
-    sessions = ledger.setdefault("sessions", {})
-    prev_out_entry = sessions.get(outgoing_agent) if isinstance(sessions.get(outgoing_agent), dict) else {}
-    if outgoing_sid or prev_out_entry:
-        updated_out = dict(prev_out_entry)
-        if outgoing_sid:
-            updated_out["session_id"] = outgoing_sid
-        updated_out["head_at_handoff"] = head
-        updated_out["updated_at"] = utc_now_iso()
-        sessions[outgoing_agent] = updated_out
-        save_session_ledger(root, ledger, state_dir)
+        sessions = ledger.setdefault("sessions", {})
+        prev_out_entry = sessions.get(outgoing_agent) if isinstance(sessions.get(outgoing_agent), dict) else {}
+        if outgoing_sid or prev_out_entry:
+            updated_out = dict(prev_out_entry)
+            if outgoing_sid:
+                updated_out["session_id"] = outgoing_sid
+            updated_out["head_at_handoff"] = head
+            updated_out["updated_at"] = utc_now_iso()
+            sessions[outgoing_agent] = updated_out
+            save_session_ledger(root, ledger, state_dir)
 
     if handoff_arg is None:
         handoff_path = anticx_dir / "handoff.md"
@@ -1822,6 +2019,68 @@ def should_fallback_to_fresh(
     return recognized
 
 
+def read_file_tail(path: Path, max_bytes: int = 65536) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes), os.SEEK_SET)
+            data = handle.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def find_quota_error_evidence(stdout_text: str, stderr_text: str = "") -> str | None:
+    """Detect provider quota / 429 exhaustion without false-matching ordinary code, diffs, or test assertions."""
+    for raw_line in reversed(stderr_text.splitlines()):
+        line = ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        if not line or line.startswith("[anticx]"):
+            continue
+        if PROVIDER_QUOTA_ERROR_RE.search(line):
+            return compact_one_line(line, limit=160)
+
+    non_empty = [ANSI_ESCAPE_RE.sub("", ln).strip() for ln in stdout_text.splitlines() if ln.strip()]
+    for line in reversed(non_empty[-40:]):
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("type") or event.get("event")
+            err = event.get("error")
+            is_err = bool(event.get("is_error")) or kind in ("error", "turn.failed") or err is not None
+            if not is_err:
+                continue
+            candidates: list[str] = []
+            if isinstance(err, dict):
+                for k in ("message", "code", "type", "details"):
+                    if isinstance(err.get(k), str):
+                        candidates.append(err[k])
+            elif isinstance(err, str):
+                candidates.append(err)
+            for k in ("message", "error_message", "reason"):
+                if isinstance(event.get(k), str):
+                    candidates.append(event[k])
+            joined = " ".join(candidates)
+            if joined and PROVIDER_QUOTA_ERROR_RE.search(joined):
+                return compact_one_line(joined, limit=160)
+            continue
+        if PLAIN_ERROR_PREFIX_RE.search(line) and PROVIDER_QUOTA_ERROR_RE.search(line):
+            return compact_one_line(line, limit=160)
+    return None
+
+
+def is_quota_exhaustion_error(exit_code: int, stdout_text: str, stderr_text: str = "") -> bool:
+    if exit_code == 0:
+        return False
+    return find_quota_error_evidence(stdout_text, stderr_text) is not None
+
+
 def agent_display_name(agent: str) -> str:
     return "Antigravity" if agent == "agy" else "Codex"
 
@@ -2151,6 +2410,9 @@ def run_worker(spec_path: Path) -> int:
     deadline = started_ts + timeout_seconds
 
     win_lock_handle = None
+    live_from_agent = from_agent
+    effective_target = target
+    effective_model = selected_model
 
     def push_live_feed(state_name: str, mode_name: str, summary_text: str) -> None:
         update_active_takeovers_feed(
@@ -2160,9 +2422,10 @@ def run_worker(spec_path: Path) -> int:
                 "worktree": str(root),
                 "repo_name": root.name,
                 "branch": branch,
-                "from_agent": from_agent,
-                "target": target,
-                "model": selected_model,
+                "from_agent": live_from_agent,
+                "initial_from_agent": from_agent,
+                "target": effective_target,
+                "model": effective_model,
                 "mode": mode_name,
                 "state": state_name,
                 "exit_code": None,
@@ -2276,7 +2539,142 @@ def run_worker(spec_path: Path) -> int:
                 on_summary=lambda s: push_live_feed("running", final_mode, s),
             )
 
-        detected_sid = extract_run_session_id(target, run_dir) or (
+        cascaded_from: str | None = None
+        quota_evidence = (
+            find_quota_error_evidence(read_file_tail(result_path), read_file_tail(diagnostics_path))
+            if exit_code != 0
+            else None
+        )
+        quota_exhausted = bool(quota_evidence)
+        cancelled_now = (run_dir / "cancel.request").exists() or (run_dir / "cancel.ack").exists()
+
+        if (
+            quota_exhausted
+            and spec.get("cascade_on_quota")
+            and exit_code not in (124, 130)
+            and not cancelled_now
+            and time.monotonic() < deadline
+            and is_auto_orchestration_enabled()
+        ):
+            cascade_target = "codex" if target == "agy" else "agy"
+            remaining_sec = max(1, int(deadline - time.monotonic()))
+            spec_handoff = Path(spec["handoff_path"]) if spec.get("handoff_path") else None
+            try:
+                repacked = pack_worktree_context(
+                    root,
+                    handoff_arg=spec_handoff,
+                    target=cascade_target,
+                    state_dir=state_dir,
+                    update_outgoing_ledger=False,
+                )
+                rel_h = repacked["handoff_path"].relative_to(root).as_posix()
+                rel_p = repacked["context_pack_path"].relative_to(root).as_posix()
+                cascade_prompt = (
+                    f"前序接力目标 {agent_display_name(target)} 因额度/限流中断（{quota_evidence}），"
+                    f"现已自动转交由 {agent_display_name(cascade_target)} 单次接力继续。"
+                    f"请阅读 AGENTS.md、交接记录 {rel_h} 以及最新快照 {rel_p}，"
+                    "核对分支、HEAD 和已有改动（含前序未提交修改），继续完成剩余工作并执行相关测试，"
+                    "将进度与决策写回 .anticx/checkpoint.json，避免再次套娃派发其他写入方。"
+                )
+                cascade_summary = run_dir / "last_message.txt"
+                if cascade_target == "codex":
+                    cascade_cmd, cascade_model = build_codex_command(
+                        None, env, None, None, cascade_prompt, cascade_summary
+                    )
+                else:
+                    cascade_cmd, cascade_model = build_agy_command(
+                        None, env, None, cascade_prompt, timeout_seconds=remaining_sec
+                    )
+            except (RuntimeError, ValueError, OSError) as exc:
+                append_progress_line(
+                    progress_log_path,
+                    f"{agent_display_name(target)} 触发限额，尝试自动转交 {agent_display_name(cascade_target)} 失败：{compact_one_line(str(exc))}",
+                )
+            else:
+                first_leg_archive = run_dir / (
+                    "first_leg_result.jsonl" if target == "codex" else "first_leg_result.json"
+                )
+                if result_path.is_file():
+                    shutil.move(str(result_path), str(first_leg_archive))
+                if (run_dir / "last_message.txt").is_file():
+                    try:
+                        (run_dir / "last_message.txt").unlink()
+                    except OSError:
+                        pass
+
+                cascaded_from = target
+                live_from_agent = target
+                effective_target = cascade_target
+                effective_model = cascade_model
+                final_mode = "quota_cascade"
+                effective_result_path = run_dir / (
+                    "result.jsonl" if cascade_target == "codex" else "result.json"
+                )
+                cascade_stderr_path = run_dir / "cascade_stderr.log"
+                effective_result_path.touch()
+                cascade_stderr_path.touch()
+
+                append_progress_line(
+                    progress_log_path,
+                    f"{agent_display_name(target)} 触发限额/429，已重新打包上下文并自动单次转交 {agent_display_name(cascade_target)}…",
+                )
+                with diagnostics_path.open("a", encoding="utf-8") as diag_h:
+                    diag_h.write(
+                        f"[anticx] Target {target} hit quota/rate-limit ({quota_evidence}); "
+                        f"cascading once to {cascade_target}.\n"
+                    )
+                info = read_json_file(run_json_path) or {}
+                info["mode"] = final_mode
+                info["initial_from_agent"] = from_agent
+                info["from_agent"] = live_from_agent
+                info["target"] = cascade_target
+                info["model"] = cascade_model
+                info["cascaded_from"] = target
+                info["cascaded_to"] = cascade_target
+                info["quota_exhausted_on"] = target
+                info["first_leg_result"] = str(first_leg_archive)
+                info["result"] = str(effective_result_path)
+                if cascade_target == "codex":
+                    info["last_message"] = str(cascade_summary)
+                else:
+                    info.pop("last_message", None)
+                atomic_write_json(run_json_path, info)
+
+                push_live_feed(
+                    "fallback",
+                    final_mode,
+                    f"{agent_display_name(target)} 限额 → 自动转交 {agent_display_name(cascade_target)} 运行中",
+                )
+
+                exit_code = run_monitored_command(
+                    cascade_cmd,
+                    deadline=deadline,
+                    cwd=root,
+                    env=env,
+                    stdout_path=effective_result_path,
+                    stderr_path=cascade_stderr_path,
+                    stderr_mode="w",
+                    target=cascade_target,
+                    progress_log_path=progress_log_path,
+                    on_summary=lambda s: push_live_feed("fallback", final_mode, s),
+                )
+                cascade_err_tail = read_file_tail(cascade_stderr_path)
+                quota_evidence = (
+                    find_quota_error_evidence(read_file_tail(effective_result_path), cascade_err_tail)
+                    if exit_code != 0
+                    else None
+                )
+                quota_exhausted = bool(quota_evidence)
+                if cascade_stderr_path.is_file():
+                    try:
+                        err_body = cascade_stderr_path.read_text(encoding="utf-8", errors="replace")
+                        if err_body:
+                            with diagnostics_path.open("a", encoding="utf-8") as diag_h:
+                                diag_h.write(err_body)
+                    except OSError:
+                        pass
+
+        detected_sid = extract_run_session_id(effective_target, run_dir) or (
             resumed_sid if final_mode == "resume" else None
         )
         end_head = git_output(root, ["rev-parse", "HEAD"])
@@ -2294,11 +2692,25 @@ def run_worker(spec_path: Path) -> int:
                 if ln.strip()
             ]
 
+        suggested_target = ("codex" if effective_target == "agy" else "agy") if quota_exhausted else None
         info = read_json_file(run_json_path) or {}
         info["mode"] = final_mode
         info["exit_code"] = exit_code
         info["cancelled"] = (run_dir / "cancel.ack").exists()
         info["timed_out"] = timed_out
+        info["quota_exhausted"] = quota_exhausted
+        if quota_evidence:
+            info["quota_evidence"] = quota_evidence
+        if suggested_target:
+            info["suggested_target"] = suggested_target
+        if cascaded_from:
+            info["initial_from_agent"] = from_agent
+            info["from_agent"] = live_from_agent
+            info["target"] = effective_target
+            info["model"] = effective_model
+            info["cascaded_from"] = cascaded_from
+            info["cascaded_to"] = effective_target
+            info["effective_model"] = effective_model
         info["completed_at"] = now
         info["duration_sec"] = duration_sec
         info["files_touched"] = touched_files
@@ -2308,8 +2720,16 @@ def run_worker(spec_path: Path) -> int:
         if end_head:
             info["end_head"] = end_head
         ledger = load_session_ledger(root, state_dir)
+        if cascaded_from:
+            last_h = ledger.get("last_handoff")
+            if isinstance(last_h, dict) and last_h.get("run_id") == run_id:
+                last_h["target"] = effective_target
+                last_h["mode"] = final_mode
+                if end_head:
+                    last_h["head_commit"] = end_head
+                last_h["timestamp"] = now
         sessions = ledger.setdefault("sessions", {})
-        prev_entry = sessions.get(target) if isinstance(sessions.get(target), dict) else {}
+        prev_entry = sessions.get(effective_target) if isinstance(sessions.get(effective_target), dict) else {}
         updated_entry = dict(prev_entry)
         if detected_sid:
             updated_entry["session_id"] = detected_sid
@@ -2319,7 +2739,7 @@ def run_worker(spec_path: Path) -> int:
         if end_head:
             updated_entry["head_at_handoff"] = end_head
         updated_entry["updated_at"] = now
-        sessions[target] = updated_entry
+        sessions[effective_target] = updated_entry
         save_session_ledger(root, ledger, state_dir)
 
         append_attribution_event(
@@ -2328,13 +2748,15 @@ def run_worker(spec_path: Path) -> int:
                 "event": "takeover_completed",
                 "run_id": run_id,
                 "from_agent": from_agent,
-                "target": target,
-                "model": selected_model,
+                "target": effective_target,
+                "cascaded_from": cascaded_from,
+                "model": effective_model,
                 "mode": final_mode,
                 "session_id": detected_sid,
                 "exit_code": exit_code,
                 "timed_out": timed_out,
                 "cancelled": info["cancelled"],
+                "quota_exhausted": quota_exhausted,
                 "duration_sec": duration_sec,
                 "start_head": start_head,
                 "end_head": end_head,
@@ -2348,11 +2770,18 @@ def run_worker(spec_path: Path) -> int:
         if info["cancelled"]:
             final_state = "cancelled"
             status_word = "已取消"
-        if timed_out:
+        elif timed_out:
             status_word = f"接力超时（{timeout_seconds} 秒）"
             append_progress_line(progress_log_path, status_word + "，已停止执行，未自动重试。")
+        elif quota_exhausted and suggested_target:
+            status_word = f"额度不足 (exit {exit_code})，可改由 {agent_display_name(suggested_target)} 接力"
         touched_note = f"（改动 {count} 个文件）" if count is not None else "（改动统计不可用）"
-        final_summary = f"{agent_display_name(from_agent)} → {agent_display_name(target)} {status_word}{touched_note}"
+        direction_text = (
+            f"{agent_display_name(from_agent)} → {agent_display_name(cascaded_from)} 限额转交 → {agent_display_name(effective_target)}"
+            if cascaded_from
+            else f"{agent_display_name(from_agent)} → {agent_display_name(effective_target)}"
+        )
+        final_summary = f"{direction_text} {status_word}{touched_note}"
         append_progress_line(
             progress_log_path,
             f"接力结束：state={final_state}, exit={exit_code}, 耗时={duration_sec}s, 改动文件={count if count is not None else '未知'}",
@@ -2364,13 +2793,17 @@ def run_worker(spec_path: Path) -> int:
                 "worktree": str(root),
                 "repo_name": root.name,
                 "branch": end_branch,
-                "from_agent": from_agent,
-                "target": target,
-                "model": selected_model,
+                "from_agent": live_from_agent,
+                "initial_from_agent": from_agent,
+                "target": effective_target,
+                "cascaded_from": cascaded_from,
+                "model": effective_model,
                 "mode": final_mode,
                 "state": final_state,
                 "timed_out": timed_out,
                 "cancelled": info["cancelled"],
+                "quota_exhausted": quota_exhausted,
+                "suggested_target": suggested_target,
                 "exit_code": exit_code,
                 "completed_at": now,
                 "files_touched_count": count,
@@ -2741,12 +3174,15 @@ def watch_takeover_run(run_dir: Path, poll_interval: float = 1.0,
         f"=== 接力结束 (exit={exit_code}, 改动文件={len(touched) if touched is not None else '未知'}) ===",
         flush=True,
     )
-    if last_msg_path.is_file():
-        final_msg = redact_secrets(last_msg_path.read_text(encoding="utf-8", errors="replace").strip())
+    final_target = str(latest_info.get("target") or target)
+    final_result_path = Path(latest_info.get("result") or result_path)
+    final_last_msg_path = Path(latest_info.get("last_message") or last_msg_path)
+    if final_target == "codex" and final_last_msg_path.is_file():
+        final_msg = redact_secrets(final_last_msg_path.read_text(encoding="utf-8", errors="replace").strip())
         if final_msg:
             print(final_msg, flush=True)
-    elif target == "agy" and result_path.is_file():
-        _, turns = parse_agy_result_json(result_path)
+    elif final_target == "agy" and final_result_path.is_file():
+        _, turns = parse_agy_result_json(final_result_path)
         if turns:
             final_msg = redact_secrets(turns[-1][1].strip())
             if final_msg:
@@ -2775,6 +3211,178 @@ def cmd_watch(argv: list[str]) -> int:
     return watch_takeover_run(run_dir, poll_interval=args.poll_interval)
 
 
+def extract_trailing_session_quota_error(log_path: Path, max_bytes: int = 131072) -> str | None:
+    """Return quota error evidence ONLY if the session's trailing turn ended in a quota error without later recovery."""
+    if not log_path.is_file():
+        return None
+    try:
+        with log_path.open("rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            start = max(0, end - max_bytes)
+            handle.seek(start, os.SEEK_SET)
+            raw = handle.read(end - start)
+        if start > 0 and b"\n" in raw:
+            raw = raw.split(b"\n", 1)[1]
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    trailing_error: str | None = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        ev_type = str(obj.get("type") or obj.get("event") or "")
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        source_field = str(obj.get("source") or "")
+
+        # New user turn or normal assistant completion clears any earlier historical error
+        is_user_turn = (
+            (ev_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "user")
+            or (ev_type == "event_msg" and payload.get("type") == "user_message")
+            or (source_field == "USER_EXPLICIT" and ev_type == "USER_INPUT")
+        )
+        if is_user_turn:
+            trailing_error = None
+            continue
+
+        assistant_text = ""
+        if ev_type == "response_item" and payload.get("type") == "message" and payload.get("role") == "assistant":
+            assistant_text = extract_text_from_content_items(payload.get("content"))
+        elif ev_type == "event_msg" and payload.get("type") == "agent_message" and isinstance(payload.get("message"), str):
+            assistant_text = payload["message"]
+        elif ev_type == "item.completed" and isinstance(obj.get("item"), dict) and obj["item"].get("type") in {"agent_message", "message"}:
+            assistant_text = str(obj["item"].get("text") or extract_text_from_content_items(obj["item"].get("content")))
+        elif source_field == "MODEL" and ev_type == "PLANNER_RESPONSE" and isinstance(obj.get("content"), str):
+            assistant_text = obj["content"]
+
+        if assistant_text.strip():
+            # A normal assistant reply proves the session continued past any previous error.
+            trailing_error = None
+
+        err = obj.get("error") or payload.get("error")
+        is_err_event = (
+            bool(obj.get("is_error"))
+            or ev_type in {"error", "turn.failed", "ERROR", "SYSTEM_ERROR"}
+            or (ev_type == "event_msg" and payload.get("type") in {"error", "stream_error", "turn_aborted"})
+            or str(obj.get("status") or "").upper() == "FAILED"
+            or err is not None
+        )
+        if not is_err_event:
+            continue
+
+        err_parts: list[str] = []
+        if isinstance(err, dict):
+            for k in ("message", "code", "type", "details"):
+                if isinstance(err.get(k), str):
+                    err_parts.append(err[k])
+        elif isinstance(err, str):
+            err_parts.append(err)
+        for container in (obj, payload):
+            for k in ("message", "error_message", "reason", "content"):
+                if isinstance(container.get(k), str):
+                    err_parts.append(container[k])
+        joined = " ".join(err_parts)
+        if joined and PROVIDER_QUOTA_ERROR_RE.search(joined):
+            trailing_error = compact_one_line(joined, limit=160)
+
+    return trailing_error
+
+
+def detect_quota_exhaustion_in_worktree(
+    root: Path,
+    *,
+    source: str = "auto",
+) -> dict[str, Any]:
+    """Inspect worktree-scoped native session logs for an unrecovered trailing quota/429 failure."""
+    order = [source] if source in {"codex", "agy"} else ["codex", "agy"]
+    candidates: list[tuple[float, str, str | None, Path]] = []
+    for item in order:
+        if item == "codex":
+            sid, turns, log_path = scan_codex_sessions(root)
+        else:
+            sid, turns, log_path = scan_agy_sessions(root)
+        if log_path and log_path.is_file() and (sid or turns):
+            try:
+                mtime = log_path.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            candidates.append((mtime, item, sid, log_path))
+
+    if not candidates:
+        return {
+            "worktree": str(root),
+            "source": "none",
+            "session_id": None,
+            "log_path": None,
+            "quota_exhausted": False,
+            "suggested_target": None,
+            "evidence": None,
+        }
+
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    _, src, sid, log_path = candidates[0]
+    evidence = extract_trailing_session_quota_error(log_path)
+    exhausted = bool(evidence)
+    suggested = ("agy" if src == "codex" else "codex") if exhausted else None
+    return {
+        "worktree": str(root),
+        "source": src,
+        "session_id": sid,
+        "log_path": str(log_path),
+        "quota_exhausted": exhausted,
+        "suggested_target": suggested,
+        "evidence": evidence,
+    }
+
+
+def cmd_detect_quota(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="takeover.py detect-quota",
+        description="Check current worktree's native session logs for quota/429 exhaustion and optionally trigger handoff",
+    )
+    parser.add_argument("--worktree", type=Path, help="Optional worktree path")
+    parser.add_argument(
+        "--source",
+        choices=("auto", "codex", "agy"),
+        default="auto",
+        help="Native session source to inspect (default: auto)",
+    )
+    parser.add_argument(
+        "--handoff",
+        action="store_true",
+        help="When quota exhaustion is detected and auto-orchestration is enabled, immediately launch takeover to the opposite agent",
+    )
+    parser.add_argument("--follow", action="store_true", help="Stream live takeover progress when --handoff triggers")
+    parser.add_argument("--cascade-on-quota", action="store_true", help="Forward --cascade-on-quota when --handoff triggers")
+    args = parser.parse_args(argv)
+
+    if not is_auto_orchestration_enabled():
+        parser.exit(2, "AI 额度中的「自动编排」开关未打开，已忽略跨 Agent 限额检测。\n")
+
+    root = resolve_git_root(args.worktree)
+    report = detect_quota_exhaustion_in_worktree(root, source=args.source)
+    if not args.handoff or not report["quota_exhausted"] or not report["suggested_target"]:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    handoff_argv = ["--target", str(report["suggested_target"])]
+    if args.follow:
+        handoff_argv.append("--follow")
+    if args.cascade_on_quota:
+        handoff_argv.append("--cascade-on-quota")
+    if args.worktree:
+        os.chdir(root)
+    return run_takeover_cli(handoff_argv)
+
+
 def run_takeover_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2798,6 +3406,11 @@ def run_takeover_cli(argv: list[str]) -> int:
     parser.add_argument("--no-resume", action="store_true", help="Force a fresh session instead of resuming.")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, metavar="SECONDS",
                         help="Combined resume and fresh execution budget in seconds (default: 1200).")
+    parser.add_argument(
+        "--cascade-on-quota",
+        action="store_true",
+        help="If the target agent fails due to quota/429 exhaustion, re-pack context and cascade once to the opposite agent.",
+    )
     parser.add_argument(
         "--follow",
         action="store_true",
@@ -2947,6 +3560,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         worker_spec = {
             "wait_for_launcher": True,
             "timeout_seconds": args.timeout,
+            "cascade_on_quota": bool(args.cascade_on_quota),
             "baseline": baseline,
             "run_id": run_id,
             "worktree": str(root),
@@ -2957,6 +3571,7 @@ def run_takeover_cli(argv: list[str]) -> int:
             "state_dir": str(state),
             "run_dir": str(run_dir),
             "lock_path": str(lock_path),
+            "handoff_path": str(handoff),
             "target": args.target,
             "result": str(result),
             "diagnostics": str(diagnostics),
@@ -3105,6 +3720,8 @@ def main() -> None:
         sys.exit(cmd_history(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "pack":
         sys.exit(cmd_pack(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] in {"detect-quota", "detect_quota"}:
+        sys.exit(cmd_detect_quota(sys.argv[2:]))
     sys.exit(run_takeover_cli(sys.argv[1:]))
 
 
