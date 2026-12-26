@@ -33,7 +33,14 @@ import { createInterface } from 'node:readline';
 export function serve({input, output}) {
   createInterface({input}).on('line', line => {
     const request = JSON.parse(line);
-    const reply = ({id}) => ({jsonrpc:"2.0", id, result:{forwarded:true}});
+    function reply({id, method}) {
+      const results = {
+        initialize: {capabilities:{resources:{subscribe:true},tools:{}}},
+        "resources/list": {resources:[{uri:"fixture://text",name:"fixture"}]},
+        "tools/list": {tools:[{name:"check_quota"}]},
+      };
+      return {jsonrpc:"2.0", id, result:results[method] || {forwarded:true}};
+    }
     const response = Array.isArray(request) ? request.map(reply) : reply(request);
     output.write(JSON.stringify(response) + "\n");
   });
@@ -77,6 +84,29 @@ export function serve({input, output}) {
         self.toggle.write_text("on")
         for bridge in BRIDGES:
             self.assertTrue(self.rpc(bridge, call("check_quota"))["result"]["forwarded"])
+
+    def test_inline_view_preserves_upstream_resources(self):
+        for bridge in BRIDGES:
+            for ui in (False, True):
+                extensions = {"io.modelcontextprotocol/ui": {}} if ui else {}
+                with subprocess.Popen(["node", bridge], cwd=self.repo, env=self.env, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, encoding="utf8") as process:
+                    def request(method, **params):
+                        req = dict(jsonrpc="2.0", id=1, method=method, params=params)
+                        process.stdin.write(json.dumps(req)+"\n")
+                        process.stdin.flush()
+                        return json.loads(process.stdout.readline())["result"]
+                    init = request("initialize", capabilities={"extensions": extensions})
+                    self.assertTrue(init["capabilities"]["resources"]["subscribe"])
+                    resources = request("resources/list")["resources"]
+                    self.assertEqual(len(resources), 2 if ui else 1)
+                    self.assertTrue(request("resources/read", uri=resources[0]["uri"])["forwarded"])
+                    tools = {tool["name"]:tool for tool in request("tools/list")["tools"]}
+                    self.assertIn("check_quota", tools)
+                    self.assertEqual("_meta" in tools["anticx_tasks"], ui)
+                    if ui:
+                        content, = request("resources/read", uri=resources[1]["uri"])["contents"]
+                        self.assertIn("ui/initialize", content["text"])
 
     def test_standalone_bridge_flushes_large_review_on_eof(self):
         self.toggle.write_text("on")

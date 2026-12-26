@@ -8,11 +8,22 @@
 | --- | --- |
 | 发起复核 | 请 Gemini 只读复核这句话：“下单超时后直接重试”。只发这句话，不分享仓库。 |
 | 看进度 | 列出当前项目的协作任务、负责人和最新进度。 |
+| 看执行过程 | 展开刚才的复核，实时跟随它的执行过程。 |
 | 追问 | 继续问刚才的 Gemini，怎么写回归测试？可以附上它的上一轮回复。 |
 | 取消 | 取消编号 a13b92ef 的任务。确认停下后告诉我已经改了哪些文件。 |
 | 回放 | 回放这次追问和前面的问答，告诉我哪些结论经过了验证。 |
 
 主 Agent 根据任务记录在聊天中汇报。任务编号来自实际启动记录。任务处于运行中但没有新输出时，只能确认它仍在运行。主会话停止执行后不会主动推送聊天消息，可以回来后继续查询。终端的 `--follow` 和 `watch` 可单独跟随。
+
+## 展开实时执行过程
+
+1. 将宿主 MCP 服务指向仓库内的 [macOS 桥接](../quota-meter/macos/AgentBridge/bridge.mjs) 或 [Windows 桥接](../quota-meter/windows/AgentBridge/bridge.mjs)，重启服务并打开新会话。已单独安装桥接时，同步更新 `bridge.mjs` 以及 `ANTICX_TASKS_PY` 所在目录的 `tasks.py`、`takeover.py`、`task-view.html`。沿用四个任务工具的权限设置。
+2. 对主 Agent 说“列出协作任务”或“展开任务 a13b92ef”。在支持 [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) 的宿主中，派发、追问和查询结果包含任务卡片。点击 **展开执行过程** 读取最新记录。每张卡片独立跟随，可以同时展开多个任务。
+3. 卡片只读，展开后每 2 秒通过本机桥接刷新。暂停、收起、页面隐藏或任务结束时停止刷新。收起时显示上次读取的状态。服务重启、任务记录被清理或自动编排关闭后可能无法刷新，请在主对话重新查询。
+
+卡片展示 CLI 公开的进度事件，具体内容取决于接收方。最近 100 行取自日志末尾 32 KiB 的完整行，最终回复最多显示 6000 字符。完整记录可用回放查看。卡片不会展示模型的内部推理，也不会自动接管在其他窗口独立启动的任务。
+
+[Antigravity App](https://antigravity.google/docs/mcp-apps/) 支持对话内嵌卡片。桥接只在宿主初始化时声明 `io.modelcontextprotocol/ui` 能力后提供界面。未声明该能力的 Codex、Antigravity CLI 等会话仍可跟随文本日志。支持进度通知的宿主可在 `watch` 等待期间收到新事件。也可让主 Agent 在对话的命令工具中运行 `python3 -u /实际路径/tasks.py watch ID`，能否展开命令输出由宿主决定。
 
 ## MCP 与命令行
 
@@ -23,6 +34,7 @@
 | 发起只读复核 | `anticx_ask` | `ask gemini - --host codex` |
 | 列表 | `anticx_tasks` 的 `list` | `list --limit 20` |
 | 查询 | `anticx_tasks` 的 `status` | `status ID` |
+| 最近执行过程 | `anticx_tasks` 的 `live` | `live ID` |
 | 跟随最多 15 秒 | `anticx_tasks` 的 `watch` | `watch ID --seconds 15` |
 | 追问 | `anticx_followup` | `followup ID -` |
 | 取消 | `anticx_cancel` | `cancel ID` |

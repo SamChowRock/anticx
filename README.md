@@ -4,6 +4,16 @@
 
 **[下载与快速开始](#下载与快速开始)** · [协作任务指南](docs/tasks.md) · [macOS](quota-meter/macos/README.md) · [Windows](quota-meter/windows/README.md)
 
+## 在主对话展开执行过程
+
+> 列出这个项目里的协作任务，我想展开看它们正在做什么。
+
+在支持 MCP Apps 的会话中，点任务下方的 **展开执行过程**，就能看见执行步骤、命令、文件变更和回复。展开后每 2 秒刷新，收起或暂停只影响显示，后台任务继续执行。
+
+<img src="docs/screenshots/task-view.png" width="600" alt="Codex 接力任务已展开，显示修改测试文件和运行 pytest 的时间线。下方 Gemini 只读复核任务可单独展开。">
+
+上图是离线测试宿主中的实际卡片，任务数据为模拟示例。卡片需要[接入新版 MCP 桥接](docs/tasks.md#展开实时执行过程)。[Antigravity App](https://antigravity.google/docs/mcp-apps/) 支持内嵌卡片。未提供该能力的 Codex 等会话通过命令输出或文字进度跟随。
+
 ## 在 Codex 里试一次
 
 安装插件，在「AI 额度」中开启「自动编排」，登录 `agy` 并选好 Gemini 模型。然后在项目对话中输入：
@@ -24,7 +34,7 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
 回复  模拟两次并发提交，断言只生成一笔订单。
 ```
 
-还可以直接说 **“列出正在运行的任务”**、**“取消刚才的复核”** 或 **“回放这次追问”**。主会话根据工具结果汇报，当前版本没有独立的子会话面板。[查看命令、授权范围与记录保存方式](docs/tasks.md)
+还可以直接说 **“展开刚才的复核”**、**“取消刚才的复核”** 或 **“回放这次追问”**。[查看命令、授权范围与记录保存方式](docs/tasks.md)
 
 ## 查看额度与后台接力
 
@@ -221,7 +231,7 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
 
 接力和环境检查由 `agentbridge-kit/current/` 维护。桥接源码位于 `quota-meter/macos/AgentBridge/bridge.mjs`。修改后运行 `python3 scripts/sync-distributed.py` 生成独立插件和 Windows 桥接副本。安装器直接使用仓库中的发布副本。
 
-`python3 scripts/sync-distributed.py --check` 检查副本是否一致。`python3 -m unittest discover -s agentbridge-kit/tests -v` 运行离线回归测试。GitHub Actions 在 macOS 和 Windows 运行回归、自检及构建，并在 Windows 测试安装新生成的 ZIP。测试无需登录模型账号。
+`python3 scripts/sync-distributed.py --check` 检查副本是否一致。`python3 -m unittest discover -s agentbridge-kit/tests -v` 运行离线回归测试。GitHub Actions 在 macOS 和 Windows 运行回归、自检及构建，并在 Windows 测试安装新生成的 ZIP。测试无需登录模型账号。将 `ANTICX_TEST_BROWSER` 指向本机 Chrome 可执行文件后，回归测试还会使用临时浏览器配置，离线验证卡片展开、刷新、暂停、收起和结束状态。
 
 ## 从源码构建「AI 额度」
 

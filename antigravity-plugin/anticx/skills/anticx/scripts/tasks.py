@@ -73,14 +73,25 @@ def outcome(folder: Path, info: Record) -> str:
     return "cancelling" if (folder / "cancel.request").exists() else "running"
 
 
-def events(folder: Path, tail: int | None = None) -> list[str]:
+def events(folder: Path, tail: int | None = None, *, active: bool = False) -> list[str]:
     path = folder / "progress.log"
     if path.is_symlink() or not path.is_file():
         return []
     with path.open("rb") as f:
         if tail:
-            f.seek(max(0, path.stat().st_size - 32768))
-        lines = clean(f.read().decode("utf8", "replace")).splitlines()
+            # Never display a partial first line (potentially half a credential)
+            # or an unfinished write. Keep each live read bounded.
+            end = f.seek(0, os.SEEK_END)
+            start = max(0, end - 32768)
+            f.seek(start)
+            data = f.read(end - start)
+            if start:
+                data = data.partition(b"\n")[2]
+            if active:
+                data = data[:data.rfind(b"\n") + 1]
+        else:
+            data = f.read()
+        lines = clean(data.decode("utf8", "replace")).splitlines()
     return lines[-tail:] if tail else lines
 
 
@@ -98,24 +109,28 @@ def answer(folder: Path, target: str) -> str:
     return next((clean(msg) for role, msg in reversed(turns) if role == "assistant"), "")
 
 
-def snapshot(folder: Path, info: Record, *, detail: bool = True) -> Record:
+def snapshot(folder: Path, info: Record, *, detail: bool = True, live: bool = False) -> Record:
     row = {key: info[key] for key in ("id", "kind", "from_agent", "target", "model", "parent_id",
            "started_at", "completed_at", "exit_code", "mode", "duration_sec") if key in info}
     row["state"] = outcome(folder, info)
     row["task"] = t.compact_one_line(info.get("question") or info.get("task") or "接管工作区并继续交接任务")
-    recent = events(folder, 2)
+    recent = events(folder, 100 if live else 2, active=row["state"] in ACTIVE)
+    if live:
+        row["events"] = recent
     row["progress"] = t.compact_one_line(recent[-1], 200) if recent else ""
     if row["state"] in {"failed", "timed_out", "interrupted"}:
-        row["error"] = clean(info.get("error") or " ".join(recent) or LABELS[row["state"]])[:500]
-    if not detail and info.get("answer") and row["state"] == "completed":
-        row["answer"] = t.compact_one_line(info["answer"], 160)
+        row["error"] = clean(info.get("error") or " ".join(recent[-2:]) or LABELS[row["state"]])[:500]
+    if row["state"] == "completed":
+        if live or detail:
+            reply = clean(info.get("answer") or answer(folder, info["target"]))
+            row["answer"] = reply[:MAX_CONTEXT] if live else reply
+        elif info.get("answer"):
+            row["answer"] = t.compact_one_line(info["answer"], 160)
     if detail:
         if info.get("question"):
             row["question"] = clean(info["question"])
         if info.get("files_touched") is not None:
             row["files_touched"] = [clean(x) for x in info["files_touched"]]
-        if row["state"] == "completed":
-            row["answer"] = clean(info.get("answer") or answer(folder, info["target"]))
     return row
 
 
@@ -282,28 +297,43 @@ def launch(args, root: Path, state: Path, parent: Record | None) -> Path:
     return folder
 
 
-def follow(folder: Path, root: Path, seconds: int, stream: bool) -> Record:
+def follow(folder: Path, root: Path, seconds: int, stream: bool, progress: bool = False) -> Record:
     deadline = time.monotonic() + seconds
-    offset = 0
+    offset = None
     show_header = stream
     while True:
+        require_enabled()
         info = read_task(folder, root)
         if not info:
             raise ValueError("任务记录不可用。")
         done = outcome(folder, info) not in ACTIVE or (seconds and time.monotonic() >= deadline)
-        if stream:
+        if stream or progress:
             if show_header:
                 print(render(snapshot(folder, info, detail=False)), flush=True)
                 show_header = False
             path = folder / "progress.log"
             if not path.is_symlink() and path.is_file():
                 with path.open("rb") as f:
+                    end = f.seek(0, os.SEEK_END)
+                    first = offset is None or offset > end
+                    if first:
+                        offset = max(0, end - 32768) if progress else 0
+                        if offset:
+                            f.seek(offset)
+                            f.readline(32768)
+                            offset = f.tell()
                     f.seek(offset)
                     chunk = f.read()
                     if not done:
                         chunk = chunk[:chunk.rfind(b"\n") + 1]
                     if chunk:
-                        print(clean(chunk.decode("utf8", "replace")), flush=True)
+                        lines = clean(chunk.decode("utf8", "replace"))
+                        if progress:
+                            limit = 1 if first else 100
+                            for line in lines.splitlines()[-limit:]:
+                                print(json.dumps({"message": line[:500]}), file=sys.stderr, flush=True)
+                        else:
+                            print(lines, flush=True)
                     offset += len(chunk)
         if done:
             return snapshot(folder, info)
@@ -313,7 +343,7 @@ def follow(folder: Path, root: Path, seconds: int, stream: bool) -> Record:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("list", "status", "replay", "watch", "ask", "followup", "cancel"):
+    for name in ("list", "status", "live", "replay", "watch", "ask", "followup", "cancel"):
         p = sub.add_parser(name)
         p.add_argument("--json", action="store_true")
         if name == "list":
@@ -325,6 +355,7 @@ def main() -> int:
         else:
             p.add_argument("id", help="Task ID or unique prefix (8+ digits)")
         if name == "watch":
+            p.add_argument("--progress", action="store_true", help="Send JSON progress lines to stderr")
             p.add_argument("--seconds", type=int, default=0, help="Stop waiting after N seconds, 0 waits until done")
         if name in ("ask", "followup"):
             p.add_argument("question", help="Authorized text only. Use - for stdin")
@@ -355,10 +386,12 @@ def main() -> int:
             if not info:
                 raise ValueError("无法确认启动状态，请先查询已有任务。")
             row = snapshot(folder, info)
+    elif args.action == "live":
+        row = snapshot(folder, info, detail=False, live=True)
     elif args.action == "watch":
         if args.seconds < 0:
             raise ValueError("跟随时间不能为负数。")
-        row = follow(folder, root, args.seconds, not args.json)
+        row = follow(folder, root, args.seconds, not args.json, args.progress)
     elif args.action == "cancel":
         if not info.get("supports_cancel") or outcome(folder, info) not in ACTIVE:
             raise ValueError("任务已结束或旧版任务不支持取消。")

@@ -14,7 +14,7 @@
       "Write"
     ],
     "defaultPrompt": [
-      "在主对话列出 AntiCX 协作任务、各 Agent 的进度和最近回复",
+      "列出 AntiCX 协作任务，在主对话展开查看各 Agent 的实时执行过程",
       "Run a read-only Gemini second-opinion review before finalizing",
       "Prepare handoff.md and transfer this worktree when quota reaches 10%"
     ],

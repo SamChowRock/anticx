@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AntiCX · 协作任务</title>
+<style>
+:root { color-scheme:light dark; --ink:light-dark(#172431,#eef2f5); --muted:light-dark(#5c6b7b,#a9b7c7);
+  --line:light-dark(#dfe5eb,#394553); --panel:light-dark(#fff,#1d2631); --soft:light-dark(#f6f8fa,#151d27);
+  --accent:light-dark(#056557,#62dcc7); --warn:light-dark(#a93a1d,#ffae83) }
+* { box-sizing:border-box }
+body { margin:0; color:var(--ink); font:14px/1.55 system-ui,sans-serif }
+main { max-height:760px; overflow:auto; display:grid; grid-auto-rows:max-content; gap:8px }
+details { border:1px solid var(--line); border-radius:14px; background:var(--panel); min-width:0 }
+summary { display:block; cursor:pointer; list-style:none; padding:14px 16px; border-radius:14px }
+summary::-webkit-details-marker { display:none }
+summary:hover,button:hover { background:var(--soft) }
+:focus-visible { outline:2px solid var(--accent); outline-offset:-3px }
+header,footer,.meta { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+header { font-weight:650 }
+small,.meta,footer,time { font-size:12px; color:var(--muted); font-weight:400 }
+small { font-family:ui-monospace,monospace }
+.state { font-size:12px; color:var(--accent); background:color-mix(in srgb,currentColor 9%,transparent);
+  border-radius:18px; padding:2px 9px; margin-left:auto }
+.state::before { content:""; display:inline-block; width:6px; height:6px; margin-right:6px; vertical-align:2px;
+  border-radius:50%; background:currentColor }
+[data-state=failed],[data-state=timed_out],[data-state=interrupted],.error { color:var(--warn) }
+[data-state=cancelled],[data-state=cancelling] { color:var(--muted) }
+.title { margin:7px 0; overflow-wrap:anywhere }
+.meta { gap:6px; flex-wrap:nowrap }
+.preview { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.toggle { color:var(--accent); white-space:nowrap; font-weight:550 }
+.toggle::before { content:"›"; display:inline-block; margin-right:6px; font-size:16px; line-height:1; vertical-align:-1px }
+.toggle::after { content:"展开执行过程" }
+[open] .toggle::before { transform:rotate(90deg) }
+[open] .toggle::after { content:"收起执行过程" }
+[open] .preview { display:none }
+.log { max-height:310px; overflow:auto; padding:12px 16px; background:var(--soft); border-block:1px solid var(--line);
+  font-size:13px; overscroll-behavior:contain }
+.row { display:grid; grid-template-columns:62px 1fr; padding:5px 0 }
+time { font:11px/20px ui-monospace,monospace }
+.step { position:relative; padding-left:16px; min-width:0; overflow-wrap:anywhere; white-space:pre-wrap }
+.step::before { content:""; position:absolute; inset:6px auto auto 0; border-radius:50%; background:var(--line); width:8px; height:8px }
+.row:last-child .step::before { background:var(--accent) }
+.row:not(:last-child) .step::after { content:""; position:absolute; inset:16px auto -14px 3px; border-left:1px solid var(--line) }
+b { color:var(--accent); font-size:12px; margin-right:9px }
+code { font:12px/1.6 ui-monospace,monospace }
+footer { padding:9px 16px; justify-content:space-between }
+button { cursor:pointer; border:1px solid var(--line); border-radius:7px; background:transparent; padding:4px 10px;
+  font:inherit; color:var(--ink) }
+@media (max-width:390px) { summary,.log,footer { padding-inline:10px } header { gap:5px } }
+</style>
+<main>正在读取协作任务…</main>
+<script>
+"use strict";
+const main = document.querySelector("main");
+const agents = {codex:"Codex", agy:"Antigravity", gemini:"Gemini"};
+const states = {running:"运行中", completed:"已完成", cancelling:"取消中", cancelled:"已取消",
+  failed:"失败", interrupted:"已中断", timed_out:"超时"};
+const pending = new Map();
+let sequence = 0, disposed = false;
+function send(message) {
+  if (parent !== window) parent.postMessage({jsonrpc:"2.0", ...message}, "*");
+}
+function request(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++sequence;
+    const timer = setTimeout(() => { pending.delete(id); reject(); }, 12000);
+    pending.set(id, message => {
+      clearTimeout(timer);
+      if (message.error || message.result?.isError) reject();
+      else resolve(message.result);
+    });
+    send({id, method, params});
+  });
+}
+function node(parentNode, tag, text, cls) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text) el.textContent = text;
+  parentNode.append(el);
+  return el;
+}
+function step(log, line) {
+  const [, clock, tag, text] = /^(?:\[(\d\d:\d\d:\d\d)\] )?(?:\[([^\]]+)\] )?([\s\S]*)$/.exec(line);
+  const row = node(log,"div",null,"row");
+  node(row,"time",clock);
+  const body = node(row,"div",null,"step");
+  const exit = /^Cmd exit=(-?\d+)$/.exec(tag);
+  const labels = new Map([["Run","执行"],["Files","文件变更"],["stderr","诊断"]]);
+  if (tag) {
+    const label = exit ? "退出码 " + exit[1] : labels.get(tag) || tag;
+    node(body,"b",label,exit && exit[1] !== "0" ? "error" : "");
+  }
+  node(body,tag === "Run" || exit ? "code" : "span",text);
+}
+function card(initial, view) {
+  const details = node(main,"details");
+  const summary = node(details,"summary");
+  const header = node(summary,"header");
+  const role = initial.parent_id ? "追问" : initial.kind === "review" ? "只读复核" : "接力";
+  node(header,"span",agents[initial.target] + " · " + role);
+  node(header,"small","#" + initial.id.slice(0,8));
+  const badge = node(header,"span",null,"state");
+  node(summary,"div",initial.task,"title");
+  const meta = node(summary,"div",null,"meta");
+  node(meta,"span",null,"toggle");
+  const preview = node(meta,"span",null,"preview");
+  const log = node(details,"div",null,"log");
+  log.tabIndex = 0;
+  log.setAttribute("aria-label","最近的执行记录");
+  const footer = node(details,"footer");
+  const note = node(footer,"span");
+  note.setAttribute("role","status");
+  const button = node(footer,"button","暂停刷新");
+  let timer, busy = false, paused = false, failed = false, finished = false, previous;
+  function display(task) {
+    badge.dataset.state = task.state;
+    badge.textContent = states[task.state] || "未知";
+    preview.textContent = task.error || task.answer || task.progress || "等待输出";
+    finished = Array.isArray(task.events) && !["running","cancelling"].includes(task.state);
+    const lines = [...(task.events || [])];
+    if (task.error) lines.push("[异常] " + task.error);
+    if (task.answer && !lines.join("\n").endsWith(task.answer)) lines.push("[回复] " + task.answer);
+    const key = JSON.stringify(lines);
+    if (previous !== key) {
+      const bottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+      const position = log.scrollTop;
+      log.replaceChildren();
+      for (const line of lines) step(log,line);
+      if (!lines.length) log.textContent = task.progress || "暂无执行记录";
+      log.scrollTop = bottom ? log.scrollHeight : position;
+      previous = key;
+    }
+    note.textContent = finished ? "执行已结束" : "每 2 秒刷新 · 最近 100 行";
+    button.hidden = finished;
+    if (details.open) resize();
+  }
+  async function refresh() {
+    clearTimeout(timer);
+    if (disposed || !details.isConnected || !details.open || document.hidden || paused || finished || busy || failed) return;
+    busy = true;
+    try {
+      if (!view) throw new Error();
+      const result = await request("tools/call", {name:"anticx_tasks", arguments:{action:"live", id:initial.id, view}});
+      const task = result.structuredContent.tasks[0];
+      if (task.id !== initial.id) throw new Error();
+      if (!disposed && !paused && details.isConnected) display(task);
+    } catch {
+      failed = true;
+      note.textContent = "刷新中断，请检查自动编排或重新查询任务";
+      button.textContent = "重试";
+    } finally {
+      busy = false;
+      if (!disposed && details.open && !document.hidden && !paused && !finished && !failed)
+        timer = setTimeout(refresh, 2000);
+    }
+  }
+  display(initial);
+  details.ontoggle = () => {
+    if (details.open) log.scrollTop = log.scrollHeight;
+    resize();
+    refresh();
+  };
+  button.onclick = () => {
+    paused = !failed && !paused;
+    failed = false;
+    note.textContent = paused ? "刷新已暂停，任务仍由后台管理" : "正在刷新…";
+    button.textContent = paused ? "继续刷新" : "暂停刷新";
+    refresh();
+  };
+  return refresh;
+}
+let readers = [];
+document.addEventListener("visibilitychange", () => readers.forEach(refresh => refresh()));
+let height;
+function resize() {
+  const next = Math.ceil(main.getBoundingClientRect().height);
+  if (height === next || disposed) return;
+  height = next;
+  send({method:"ui/notifications/size-changed", params:{height}});
+}
+const observer = new ResizeObserver(resize);
+window.addEventListener("message", ({source,data}) => {
+  if (source !== parent || parent === window || disposed || data?.jsonrpc !== "2.0") return;
+  if (data.method === "ui/resource-teardown") {
+    disposed = true;
+    observer.disconnect();
+    readers.forEach(refresh => refresh());
+    for (const finish of pending.values()) finish({error:true});
+    pending.clear();
+    send({id:data.id,result:{}});
+  } else if (data.method === "ui/notifications/tool-result") {
+    const rows = data.params?.structuredContent?.tasks;
+    main.replaceChildren();
+    readers = [];
+    if (!rows?.length) main.textContent = data.params?.isError ? "查询失败，请检查自动编排和任务编号" : "当前工作区没有协作任务";
+    else readers = rows.map(task => card(task,data.params._meta?.["anticx/view"]));
+    resize();
+  } else if (data.method === "ui/notifications/host-context-changed") {
+    if (data.params?.theme) document.documentElement.style.colorScheme = data.params.theme;
+  } else if (!data.method && pending.has(data.id)) {
+    pending.get(data.id)(data);
+    pending.delete(data.id);
+  }
+});
+request("ui/initialize", {appInfo:{name:"AntiCX",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+  .then(result => {
+    if (result.hostContext?.theme) document.documentElement.style.colorScheme = result.hostContext.theme;
+    send({method:"ui/notifications/initialized",params:{}});
+    observer.observe(main);
+  }).catch(() => { if (!disposed) main.textContent = "无法连接会话，请在主对话查询任务进度"; });
+</script>
+</html>

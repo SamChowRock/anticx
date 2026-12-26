@@ -165,6 +165,124 @@ touch "$HOME/orphan"
         raw = self.command("node",bridge,data=json.dumps(req)+"\n")
         return json.loads(raw.stdout)["result"]
 
+    def test_live_bounded_and_redacted(self):
+        folder = self.seed("b"*32, completed_at=None, pid=os.getpid(), question="Q"*1000)
+        log = folder/"progress.log"
+        log.write_bytes(("TOKEN=" + "A"*38000 + "\n" + "step\n"*120 +
+                         "[12:30:01] [Run] TOKEN=private12345\npartial").encode())
+        row = self.record("live", folder.name[:8])
+        self.assertEqual(row["state"], "running")
+        self.assertNotIn("question", row)
+        self.assertNotIn("private12345", str(row))
+        self.assertEqual(len(row["events"]), 100)
+        self.assertIn("REDACTED", row["events"][-1])
+        self.assertNotIn("partial", str(row))
+        log.write_bytes(("TOKEN=" + "A"*38000 + "\nnew\n").encode())
+        self.assertEqual(self.record("live", folder.name)["events"], ["new"])
+        self.seed("d"*32, worktree=str(self.home))
+        self.assertNotEqual(self.task("live", "dddddddd", check=False).returncode, 0)
+        self.toggle.write_text("off")
+        self.assertNotEqual(self.task("live", folder.name, check=False).returncode, 0)
+
+    def test_watch_notifications(self):
+        folder = self.seed("a"*32, completed_at=None, pid=os.getpid())
+        (folder/"progress.log").write_text("older\n[12:00:01] [Run] TOKEN=Private00001\n")
+        bridge = KIT.parents[1] / "quota-meter/macos/AgentBridge/bridge.mjs"
+        req = {"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+            "name":"anticx_tasks", "arguments":{"action":"watch","id":folder.name}, "_meta":{"progressToken":0}}}
+        self.env["ANTICX_PYTHON"] = sys.executable
+        with subprocess.Popen(["node", bridge], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, encoding="utf8") as process:
+            process.stdin.write(json.dumps(req)+"\n")
+            process.stdin.flush()
+            progress = json.loads(process.stdout.readline())
+            with (folder/"progress.log").open("a") as log:
+                log.write("[12:00:02] [Cmd exit=0] pytest\n")
+            meta = folder/"run.json"
+            tmp = folder/"updated.json"
+            tmp.write_text(json.dumps(dict(json.loads(meta.read_text()), completed_at="2026-12-25T12:00:02Z")))
+            tmp.replace(meta)
+            raw, _ = process.communicate(timeout=18)
+        update, result = map(json.loads, raw.splitlines())
+        self.assertEqual(progress["method"], "notifications/progress")
+        self.assertEqual(progress["params"]["progressToken"], 0)
+        self.assertIn("REDACTED", progress["params"]["message"])
+        self.assertEqual(update["params"]["progress"], 2)
+        self.assertIn("pytest", update["params"]["message"])
+        self.assertNotIn("Private00001", raw)
+        self.assertEqual(result["id"], 1)
+        self.assertNotIn("structuredContent", result["result"])
+
+    def test_inline_view_refresh(self):
+        folder = self.seed("31f5ea62"*4, completed_at=None, pid=os.getpid(), task="检查订单重试逻辑，补充回归测试")
+        self.seed("b"*32, worktree=str(self.home))
+        log = folder/"progress.log"
+        log.write_text("[11:05:01] [Codex] 已定位订单超时后的重试分支\n", encoding="utf8")
+        bridge = KIT.parents[1] / "quota-meter/macos/AgentBridge/bridge.mjs"
+        self.env["ANTICX_PYTHON"] = sys.executable
+        with subprocess.Popen(["node", bridge], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, encoding="utf8") as process:
+            def request(method, **params):
+                req = {"jsonrpc":"2.0", "id":1, "method":method, "params":params}
+                process.stdin.write(json.dumps(req)+"\n")
+                process.stdin.flush()
+                return json.loads(process.stdout.readline())["result"]
+
+            def query(**args):
+                return request("tools/call", name="anticx_tasks", arguments=args)
+
+            mime = "text/html;profile=mcp-app"
+            init = request("initialize", capabilities={"extensions":{"io.modelcontextprotocol/ui":{"mimeTypes":[mime]}}})
+            self.assertIn("resources", init["capabilities"])
+            tools = {t["name"]:t for t in request("tools/list")["tools"]}
+            resource, = request("resources/list")["resources"]
+            self.assertEqual(resource["mimeType"], mime)
+            for name in ("anticx_tasks","anticx_ask","anticx_followup"):
+                self.assertEqual(tools[name]["_meta"]["ui"]["resourceUri"], resource["uri"])
+            self.assertTrue(tools["anticx_tasks"]["annotations"]["readOnlyHint"])
+            content, = request("resources/read", uri=resource["uri"])["contents"]
+            self.assertEqual(content["text"], (KIT/"task-view.html").read_text(encoding="utf8"))
+            initial = query(action="list", worktree=str(self.root))
+            row, = initial["structuredContent"]["tasks"]
+            self.assertEqual(row["id"], folder.name)
+            self.assertNotIn(str(self.root), str(initial))
+            view = initial["_meta"]["anticx/view"]
+            self.assertTrue(query(action="live", id="b"*32, view=view)["isError"])
+            self.assertTrue(query(action="live", id=folder.name, view=view, worktree=str(self.root))["isError"])
+            self.assertTrue(query(action="replay", id=folder.name, view=view)["isError"])
+            first = query(action="live", id=folder.name, view=view)
+            with log.open("a", encoding="utf8") as f:
+                f.write("[11:05:07] [Files] tests/test_orders.py\n[11:05:08] [Run] pytest -q tests/test_orders.py\n")
+            second = query(action="live", id=folder.name, view=view)
+            self.assertEqual(len(first["structuredContent"]["tasks"][0]["events"]), 1)
+            self.assertEqual(len(second["structuredContent"]["tasks"][0]["events"]), 3)
+            meta = folder/"run.json"
+            meta.write_text(json.dumps(dict(json.loads(meta.read_text()), completed_at="2026-12-25T11:05:10Z",
+                                            answer="2 项回归测试已通过。")))
+            last = query(action="live", id=folder.name, view=view)
+            self.assertEqual(last["structuredContent"]["tasks"][0]["state"], "completed")
+            self.toggle.write_text("off")
+            self.assertTrue(query(action="live", id=folder.name, view=view)["isError"])
+        if os.environ.get("ANTICX_TEST_BROWSER"):
+            self.check_browser(content["text"], [initial, first, second, last])
+
+    def check_browser(self, app, results):
+        """Optional offline integration test with an isolated Chromium profile."""
+        host = Path(__file__).with_name("task-view-host.html").read_text(encoding="utf8")
+        page = self.home/"host.html"
+        data = json.dumps([app, results]).replace("<", "\\u003c")
+        page.write_text(host.replace("/* fixtures */ null", data), encoding="utf8")
+        chrome = [os.environ["ANTICX_TEST_BROWSER"], "--headless", "--no-first-run", "--disable-gpu",
+                  "--use-mock-keychain", "--password-store=basic", "--disable-breakpad",
+                  "--disable-background-networking", "--disable-extensions", "--disable-sync",
+                  "--user-data-dir="+str(self.home/"profile")]
+        output = self.command(*chrome, "--virtual-time-budget=14000", "--dump-dom", page.as_uri(), check=False)
+        self.assertIn("<title>Passed</title>", output.stdout[:400], output.stdout[:400])
+        if os.environ.get("ANTICX_TEST_SCREENSHOT"):
+            self.command(*chrome, "--virtual-time-budget=2500", "--window-size=600,393",
+                         "--force-device-scale-factor=2", "--screenshot="+os.environ["ANTICX_TEST_SCREENSHOT"], page.as_uri())
+        self.assertEqual(output.returncode, 0, output.stderr[-560:])
+
     def test_bridge_scope_gate_and_query(self):
         self.seed("e"*32)
         for platform in ("macos","windows"):
