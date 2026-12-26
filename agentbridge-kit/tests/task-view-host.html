@@ -55,6 +55,12 @@ window.onmessage = async ({source, data}) => {
     await wait(2400);
     assert(calls === 4 && query(".state").textContent === "已完成", "terminal");
     assert(query(".log").innerText.includes("2 项回归测试已通过"), "reply");
+    post({method:"ui/notifications/tool-result", params:results[4]});
+    await wait(200);
+    assert(query("summary").textContent.includes("观察 #31f5ea62"), "native observer label");
+    query("summary").click();
+    await wait(2200);
+    assert(calls === 4 && query(".log").innerText.includes("重试分支"), "no secondary poll");
     post({id:99, method:"ui/resource-teardown", params:{}});
   } else if (data.id === 99) {
     document.title = "Passed";

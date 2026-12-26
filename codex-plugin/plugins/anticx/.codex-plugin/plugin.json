@@ -1,7 +1,7 @@
 {
   "name": "anticx",
   "version": "1.1.0",
-  "description": "AntiCX: in-chat task status, follow-ups, cancellation and replay, Codex ↔ Antigravity symmetric collaboration, read-only cross-review, and <= 10% low-quota worktree handoff integrated with AI Quota Meter (AI 额度).",
+  "description": "AntiCX: native observer subagents, in-chat task status, follow-ups, cancellation and replay, Codex ↔ Antigravity symmetric collaboration, read-only cross-review, and <= 10% low-quota worktree handoff integrated with AI Quota Meter (AI 额度).",
   "skills": "./skills/",
   "interface": {
     "displayName": "AntiCX",
@@ -15,7 +15,7 @@
     ],
     "defaultPrompt": [
       "列出 AntiCX 协作任务，在主对话展开查看各 Agent 的实时执行过程",
-      "Run a read-only Gemini second-opinion review before finalizing",
+      "用原生子 Agent 跟踪刚才的 AntiCX 任务，只观察进度，不重复派发",
       "Prepare handoff.md and transfer this worktree when quota reaches 10%"
     ],
     "logo": "./assets/logo.svg"

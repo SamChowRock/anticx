@@ -15,6 +15,7 @@
 | `skills/anticx/scripts/check_quota_meter.py` | 只读环境自检脚本：检查「AI 额度」安装状态、自动编排开关与 CLI 路径，未安装时给出安装引导 |
 | `skills/anticx/scripts/tasks.py` | 在主会话中发起只读复核、查询进度、追问、取消和回放任务 |
 | `skills/anticx/scripts/task-view.html` | 内嵌的只读任务时间线，与 `tasks.py` 放在同一目录 |
+| `agents/anticx-observer.md` | Antigravity 原生任务观察员。按要求在子会话里跟踪已授权的任务，不重复派发 |
 | `skills/anticx/scripts/takeover.py` | 跨平台双向接力与上下文脚本：支持 `--target agy\|codex`、`.anticx/` 自动脱敏打包、`checkpoint` / `transcript` / `review-pack` / `history` / `pack` 子命令、Session Delta `resume` 与菜单栏进度通知联动 |
 | `skills/anticx/scripts/Start-Antigravity.ps1` | Windows PowerShell Antigravity 接力启动脚本 |
 | `mcp_config.example.json` | 可选的 MCP 桥接配置示例（直接指向 `bridge.mjs` 即可零依赖使用 4 个上下文与盲审工具；安装 `@rodolfonobrega/agentbridge` 后自动合并 `ask_codex` / `ask_agy` 等工具） |

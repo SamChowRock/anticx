@@ -9,6 +9,8 @@
 | 发起复核 | 请 Gemini 只读复核这句话：“下单超时后直接重试”。只发这句话，不分享仓库。 |
 | 看进度 | 列出当前项目的协作任务、负责人和最新进度。 |
 | 看执行过程 | 展开刚才的复核，实时跟随它的执行过程。 |
+| 打开子会话 | 用原生子 Agent 跟踪编号 a13b92ef 的任务，只观察，不重复派发。 |
+| 停止观察 | 关闭这个观察员，让原任务继续跑。 |
 | 追问 | 继续问刚才的 Gemini，怎么写回归测试？可以附上它的上一轮回复。 |
 | 取消 | 取消编号 a13b92ef 的任务。确认停下后告诉我已经改了哪些文件。 |
 | 回放 | 回放这次追问和前面的问答，告诉我哪些结论经过了验证。 |
@@ -25,6 +27,21 @@
 
 [Antigravity App](https://antigravity.google/docs/mcp-apps/) 支持对话内嵌卡片。桥接只在宿主初始化时声明 `io.modelcontextprotocol/ui` 能力后提供界面。未声明该能力的 Codex、Antigravity CLI 等会话仍可跟随文本日志。支持进度通知的宿主可在 `watch` 等待期间收到新事件。也可让主 Agent 在对话的命令工具中运行 `python3 -u /实际路径/tasks.py watch ID`，能否展开命令输出由宿主决定。
 
+## 原生子会话观察
+
+已有任务在后台运行时，说“在原生子会话里跟踪刚才的任务”。主 Agent 核对工作区、任务编号和授权，用宿主自己的委派工具创建一个观察员。比如 `anticx_gemini_a13b92ef` 代表观察 Gemini 任务 `#a13b92ef` 的子会话。具体显示名由宿主决定。
+
+| 主会话 | 角色安装 | 在哪里看 |
+| --- | --- | --- |
+| [Codex](https://learn.chatgpt.com/docs/agent-configuration/subagents) | 仓库安装脚本将 `anticx_observer.toml` 放入 Codex 用户目录的 `agents/`，保留同名自定义文件。只通过市场安装插件时，可将[角色文件](../codex-plugin/plugins/anticx/agents/anticx_observer.toml)放入项目的 `.codex/agents/` | 桌面端打开子会话，CLI 使用 `/subagents`。仅支持通用委派时由主会话传入观察指令 |
+| [Antigravity](https://antigravity.google/docs/subagents/) | 插件自带 [anticx-observer](../antigravity-plugin/anticx/agents/anticx-observer.md)，继承当前工作区 | 点击会话中的子 Agent，或从 Overview 的 Subagents 列表进入。CLI 可按 `Alt+J` |
+
+更新插件后开启新会话。仅在明确要求、自动编排开启且允许宿主读取对应进度时委派。观察员会使用宿主模型的额度和权限。只读约束由观察指令与查询命令实现，宿主仍负责沙箱和审批。任务已结束时直接回放，宿主不提供原生委派时可看卡片或命令输出。
+
+**执行方和观察员分开管理。** 观察员读取 AntiCX 管理的复核、追问或接力日志。外部 CLI 进程仍独立运行。观察员无法控制外部模型或查看其内部推理。要改变任务或取消执行，请在主会话向原任务发出追问或取消请求。关闭观察员只停止跟随。
+
+**增量读取**使用 `anticx_tasks(action="observe", id=ID)` 或 `tasks.py observe ID --json`。首次立即返回最近的事件、状态和 `cursor`。后续调用传回同一任务的 `cursor`（命令行用 `--cursor`），有新事件或进入终态时返回，最长等待 15 秒。脚本可用 `--seconds 0` 立即检查。每次最多展示日志末尾 32 KiB 内的 60 行，`truncated` 表示可能有省略或日志已重置。只读公开事件，不额外读取原始问题和会话转录。日志可能包含公开回复和项目内容，按授权范围使用。
+
 ## MCP 与命令行
 
 插件内置 `skills/anticx/scripts/tasks.py`，也可使用仓库里的 [tasks.py](../agentbridge-kit/current/tasks.py)。无需 MCP 即可通过脚本操作。命令在目标项目的 Git 工作区执行，下表省略 `python3 /实际路径/tasks.py`。Windows 也可用 `python`。
@@ -35,6 +52,7 @@
 | 列表 | `anticx_tasks` 的 `list` | `list --limit 20` |
 | 查询 | `anticx_tasks` 的 `status` | `status ID` |
 | 最近执行过程 | `anticx_tasks` 的 `live` | `live ID` |
+| 观察新增事件 | `anticx_tasks` 的 `observe` | `observe ID [--cursor 上次游标]` |
 | 跟随最多 15 秒 | `anticx_tasks` 的 `watch` | `watch ID --seconds 15` |
 | 追问 | `anticx_followup` | `followup ID -` |
 | 取消 | `anticx_cancel` | `cancel ID` |

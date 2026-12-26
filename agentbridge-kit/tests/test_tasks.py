@@ -184,6 +184,108 @@ touch "$HOME/orphan"
         self.toggle.write_text("off")
         self.assertNotEqual(self.task("live", folder.name, check=False).returncode, 0)
 
+    @unittest.skipUnless(os.name == "posix", "fixture uses sh")
+    def test_observer_attaches_without_redispatch(self):
+        self.fake_cli("""
+echo dispatch >> "$HOME/calls"
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"review started"}}'
+while [ ! -f "$HOME/finish" ]; do sleep .1; done
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"review finished"}}'
+""")
+        task = self.record("ask", "codex", "sample", "--host", "agy", "--timeout", "12")
+        uid = task["id"]
+        record = self.state / uid / "task.json"
+        lines = []
+        cursor = []
+        try:
+            for _ in range(6):
+                delta = self.record("observe", uid, "--seconds", "1", *cursor)
+                self.assertEqual(delta["state"], "running")
+                cursor = ["--cursor", delta["cursor"]]
+                lines.extend(delta["events"])
+                if "review started" in str(lines):
+                    break
+            self.assertIn("review started", str(lines))
+            self.assertTrue(record.exists())
+        finally:
+            (self.home/"finish").touch()
+        for _ in range(6):
+            delta = self.record("observe", uid, "--seconds", "1", *cursor)
+            cursor = ["--cursor", delta["cursor"]]
+            lines.extend(delta["events"])
+            if delta["state"] != "running":
+                break
+        self.assertEqual(delta["state"], "completed")
+        self.assertEqual(str(lines).count("review started"), 1)
+        self.assertEqual(str(lines).count("review finished"), 1)
+        self.assertEqual((self.home/"calls").read_text().splitlines(), ["dispatch"])
+        self.assertEqual([p.name for p in self.state.iterdir()], [uid])
+
+    def test_observer_deltas_bound_to_task_and_worktree(self):
+        a = self.seed("a"*32, completed_at=None, pid=os.getpid(), task="do not copy",
+                      question="do not copy", answer="do not copy", error="do not copy")
+        b = self.seed("b"*32)
+        foreign = self.seed("f"*32, worktree=str(self.home))
+        log = a/"progress.log"
+        log.write_bytes("[11:00:00] [Run] 检查\r\n[11:00:01] TOKEN=Private".encode())
+        first = self.record("observe", a.name[:8])
+        self.assertEqual(first["observer_name"], "anticx_codex_aaaaaaaa")
+        self.assertEqual(first["events"], ["[11:00:00] [Run] 检查"])
+        self.assertNotIn("do not copy", str(first))
+        self.assertNotIn(str(self.root), str(first))
+        self.assertNotIn("Private", str(first))
+        with log.open("ab") as f:
+            f.write(b"123456\n[11:00:02] [Cmd exit=0] done\n")
+        update = self.record("observe", a.name, "--cursor", first["cursor"])
+        self.assertEqual(len(update["events"]), 2)
+        self.assertIn("REDACTED", update["events"][0])
+        self.assertNotIn("Private", str(update))
+        self.assertEqual(self.record("observe", a.name, "--cursor", update["cursor"], "--seconds", "0")["events"], [])
+        for uid, cursor in [(b.name, first["cursor"]), (a.name, "../secret"), (foreign.name, foreign.name+":0")]:
+            self.assertNotEqual(self.task("observe", uid, "--cursor", cursor, check=False).returncode, 0)
+        log.write_bytes(b"new\n")
+        reset = self.record("observe", a.name, "--cursor", update["cursor"])
+        self.assertTrue(reset["truncated"])
+        self.assertEqual(reset["events"], ["new"])
+        self.assertFalse((a/"cancel.request").exists())
+
+    def test_observer_terminal_and_bounds(self):
+        folder = self.seed("c"*32, cancelled=True, exit_code=130, answer="secret answer")
+        log = folder/"progress.log"
+        log.write_bytes(b"TOKEN=Private12345\nlast")
+        row = self.record("observe", folder.name, "--cursor", folder.name+":6")
+        self.assertTrue(row["truncated"])
+        self.assertEqual(row["state"], "cancelled")
+        self.assertEqual(row["events"], ["last"])
+        self.assertNotIn("secret answer", str(row))
+        log.write_bytes(b"line\n"*90 + b"last")
+        final = self.record("observe", folder.name)
+        self.assertTrue(final["truncated"])
+        self.assertEqual(len(final["events"]), 60)
+        self.assertEqual(final["events"][-1], "last")
+        result = self.rpc("anticx_tasks", action="observe", id=folder.name, cursor=final["cursor"])
+        self.assertEqual(json.loads(result["content"][0]["text"])["events"], [])
+        self.assertTrue(self.rpc("anticx_tasks",action="observe",id=folder.name,cursor="--help")["isError"])
+        self.assertTrue(self.rpc("anticx_tasks",action="observe",id=folder.name,cursor="d"*32+":0")["isError"])
+        self.assertTrue(self.rpc("anticx_tasks",action="watch",id=folder.name,cursor=final["cursor"])["isError"])
+        self.toggle.write_text("off")
+        self.assertTrue(self.rpc("anticx_tasks", action="observe", id=folder.name)["isError"])
+
+    def test_observer_stops_on_gate_change(self):
+        folder = self.seed("e"*32, completed_at=None, pid=os.getpid())
+        cursor = self.record("observe", folder.name)["cursor"]
+        with subprocess.Popen([sys.executable, TASK, "observe", folder.name, "--cursor", cursor],
+                              cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              encoding="utf8") as proc:
+            time.sleep(.5)
+            self.assertIsNone(proc.poll())
+            self.toggle.write_text("off")
+            stdout, stderr = proc.communicate(timeout=6)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(stdout)
+            self.assertIn("自动编排", stderr)
+        self.assertFalse((folder/"cancel.request").exists())
+
     def test_watch_notifications(self):
         folder = self.seed("a"*32, completed_at=None, pid=os.getpid())
         (folder/"progress.log").write_text("older\n[12:00:01] [Run] TOKEN=Private00001\n")
@@ -242,6 +344,10 @@ touch "$HOME/orphan"
             self.assertTrue(tools["anticx_tasks"]["annotations"]["readOnlyHint"])
             content, = request("resources/read", uri=resource["uri"])["contents"]
             self.assertEqual(content["text"], (KIT/"task-view.html").read_text(encoding="utf8"))
+            observer = query(action="observe", id=folder.name)
+            self.assertIn("observation", observer["structuredContent"])
+            self.assertNotIn("_meta", observer)
+            self.assertNotIn("tasks", observer["structuredContent"])
             initial = query(action="list", worktree=str(self.root))
             row, = initial["structuredContent"]["tasks"]
             self.assertEqual(row["id"], folder.name)
@@ -264,7 +370,7 @@ touch "$HOME/orphan"
             self.toggle.write_text("off")
             self.assertTrue(query(action="live", id=folder.name, view=view)["isError"])
         if os.environ.get("ANTICX_TEST_BROWSER"):
-            self.check_browser(content["text"], [initial, first, second, last])
+            self.check_browser(content["text"], [initial, first, second, last, observer])
 
     def check_browser(self, app, results):
         """Optional offline integration test with an isolated Chromium profile."""
@@ -276,7 +382,7 @@ touch "$HOME/orphan"
                   "--use-mock-keychain", "--password-store=basic", "--disable-breakpad",
                   "--disable-background-networking", "--disable-extensions", "--disable-sync",
                   "--user-data-dir="+str(self.home/"profile")]
-        output = self.command(*chrome, "--virtual-time-budget=14000", "--dump-dom", page.as_uri(), check=False)
+        output = self.command(*chrome, "--virtual-time-budget=17000", "--dump-dom", page.as_uri(), check=False)
         self.assertIn("<title>Passed</title>", output.stdout[:400], output.stdout[:400])
         if os.environ.get("ANTICX_TEST_SCREENSHOT"):
             self.command(*chrome, "--virtual-time-budget=2500", "--window-size=600,393",

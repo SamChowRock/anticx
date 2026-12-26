@@ -25,3 +25,17 @@ CODEX="$(resolve_codex)"
 "${CODEX}" plugin marketplace add "${SCRIPT_DIR}"
 "${CODEX}" plugin add anticx@anticx-local
 echo "Installed Codex plugin 'anticx@anticx-local' successfully."
+
+# Codex discovers roles in its agents directory, independently of marketplace skills.
+roles="${CODEX_HOME:-$HOME/.codex}/agents"
+role="anticx_observer.toml"
+source_role="$SCRIPT_DIR/plugins/anticx/agents/$role"
+mkdir -p "$roles"
+if [[ -L "$roles/$role" || -e "$roles/$role" ]]; then
+  if [[ -L "$roles/$role" ]] || ! cmp -s "$source_role" "$roles/$role"; then
+    print -u2 "Keeping existing Codex role $roles/$role. Compare with $source_role before using it."
+  fi
+else
+  cp -n "$source_role" "$roles/$role"
+  echo "Installed Codex role $roles/$role"
+fi

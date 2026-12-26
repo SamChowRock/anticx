@@ -73,26 +73,56 @@ def outcome(folder: Path, info: Record) -> str:
     return "cancelling" if (folder / "cancel.request").exists() else "running"
 
 
+def progress_window(folder: Path, offset: int, active: bool) -> tuple[list[str], int, bool]:
+    """Read a bounded suffix, starting only at a whole line. Offsets count bytes, not characters."""
+    path = folder / "progress.log"
+    if path.is_symlink() or not path.is_file():
+        return [], 0, bool(offset)
+    with path.open("rb") as f:
+        end = f.seek(0, os.SEEK_END)
+        start = max(offset if offset <= end else 0, end - 32768)
+        f.seek(max(0, start - 1))
+        if start and f.read(1) != b"\n":
+            # Never expose the middle of a credential, even with a forged cursor.
+            skipped = f.readline(end - start)
+            if active and not skipped.endswith(b"\n"):
+                return [], 0, True
+            start = f.tell()
+        data = f.read(end - start)
+        if active:
+            data = data[:data.rfind(b"\n") + 1]
+        return clean(data.decode("utf8", "replace")).splitlines(), start + len(data), start != offset
+
+
 def events(folder: Path, tail: int | None = None, *, active: bool = False) -> list[str]:
+    if tail:
+        return progress_window(folder, 0, active)[0][-tail:]
     path = folder / "progress.log"
     if path.is_symlink() or not path.is_file():
         return []
-    with path.open("rb") as f:
-        if tail:
-            # Never display a partial first line (potentially half a credential)
-            # or an unfinished write. Keep each live read bounded.
-            end = f.seek(0, os.SEEK_END)
-            start = max(0, end - 32768)
-            f.seek(start)
-            data = f.read(end - start)
-            if start:
-                data = data.partition(b"\n")[2]
-            if active:
-                data = data[:data.rfind(b"\n") + 1]
-        else:
-            data = f.read()
-        lines = clean(data.decode("utf8", "replace")).splitlines()
-    return lines[-tail:] if tail else lines
+    return clean(path.read_text(encoding="utf8", errors="replace")).splitlines()
+
+
+def observe(folder: Path, root: Path, cursor: str | None, seconds: int) -> Record:
+    """Read one delta for a native observer, without opening prompts or transcripts."""
+    if cursor is not None and not re.fullmatch(folder.name + r":[0-9]{1,19}", cursor):
+        raise ValueError("观察游标无效或属于另一个任务。")
+    offset = int(cursor.split(":")[1]) if cursor else 0
+    deadline = time.monotonic() + seconds
+    while True:
+        require_enabled()
+        info = read_task(folder, root)
+        if not info:
+            raise ValueError("任务记录不可用。")
+        state = outcome(folder, info)
+        lines, position, skipped = progress_window(folder, offset, state in ACTIVE)
+        if cursor is None or lines or state not in ACTIVE or time.monotonic() >= deadline:
+            require_enabled()
+            return dict(id=folder.name, target=info["target"], kind=info["kind"], state=state,
+                        observer_name=f'anticx_{info["target"]}_{folder.name[:8]}',
+                        cursor=f"{folder.name}:{position}", events=lines[-60:],
+                        truncated=skipped or len(lines) > 60)
+        time.sleep(.25)
 
 
 def answer(folder: Path, target: str) -> str:
@@ -343,7 +373,7 @@ def follow(folder: Path, root: Path, seconds: int, stream: bool, progress: bool 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    for name in ("list", "status", "live", "replay", "watch", "ask", "followup", "cancel"):
+    for name in ("list", "status", "live", "observe", "replay", "watch", "ask", "followup", "cancel"):
         p = sub.add_parser(name)
         p.add_argument("--json", action="store_true")
         if name == "list":
@@ -354,6 +384,9 @@ def main() -> int:
             p.add_argument("--model")
         else:
             p.add_argument("id", help="Task ID or unique prefix (8+ digits)")
+        if name == "observe":
+            p.add_argument("--cursor", help="Continue from this task's previous observation")
+            p.add_argument("--seconds", type=int, choices=range(16), default=15)
         if name == "watch":
             p.add_argument("--progress", action="store_true", help="Send JSON progress lines to stderr")
             p.add_argument("--seconds", type=int, default=0, help="Stop waiting after N seconds, 0 waits until done")
@@ -373,6 +406,9 @@ def main() -> int:
         return 0
     if args.action != "ask":
         folder = lookup(state, root, args.id)
+        if args.action == "observe":
+            emit(observe(folder, root, args.cursor, args.seconds), True)
+            return 0
         info = read_task(folder, root)
         if not info:
             raise ValueError("任务记录不可用。")

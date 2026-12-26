@@ -191,9 +191,17 @@ window.addEventListener("message", ({source,data}) => {
     send({id:data.id,result:{}});
   } else if (data.method === "ui/notifications/tool-result") {
     const rows = data.params?.structuredContent?.tasks;
+    const delta = data.params?.structuredContent?.observation;
     main.replaceChildren();
     readers = [];
-    if (!rows?.length) main.textContent = data.params?.isError ? "查询失败，请检查自动编排和任务编号" : "当前工作区没有协作任务";
+    if (delta) {
+      const history = node(main,"details");
+      node(history,"summary",agents[delta.target] + " · 观察 #" + delta.id.slice(0,8) + " · " +
+        states[delta.state] + " · " + (delta.truncated ? "最近 " : "新增 ") + delta.events.length + " 行");
+      const log = node(history,"div",null,"log");
+      for (const line of delta.events) step(log,line);
+      if (!delta.events.length) log.textContent = "本次没有新输出";
+    } else if (!rows?.length) main.textContent = data.params?.isError ? "查询失败，请检查自动编排和任务编号" : "当前工作区没有协作任务";
     else readers = rows.map(task => card(task,data.params._meta?.["anticx/view"]));
     resize();
   } else if (data.method === "ui/notifications/host-context-changed") {

@@ -122,6 +122,21 @@ if (-not $SkipCodex) {
         & $codex.Source plugin add 'anticx@anticx-local'
         if ($LASTEXITCODE -ne 0) { throw 'Codex plugin installation failed.' }
         $Installed += 'Codex Plugin (anticx) -> anticx@anticx-local'
+        $codexHomeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+        $roles = Join-Path $codexHomeDir 'agents'
+        $null = New-Item -ItemType Directory -Force -Path $roles
+        $role = Join-Path $roles 'anticx_observer.toml'
+        $sourceRole = Join-Path $marketplaceRoot 'plugins/anticx/agents/anticx_observer.toml'
+        if (Test-Path -LiteralPath $role) {
+            $item = Get-Item -LiteralPath $role -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                (Get-FileHash -LiteralPath $role).Hash -ne (Get-FileHash -LiteralPath $sourceRole).Hash) {
+                Write-Warning "Keeping existing Codex role $role. Compare with $sourceRole before using it."
+            }
+        } else {
+            [IO.File]::Copy($sourceRole, $role, $false)
+            $Installed += "Codex role -> $role"
+        }
     } else {
         Write-Warning 'Codex CLI not found in PATH; skipping Codex plugin install.'
         $Skipped += 'Codex Plugin (未检测到 codex CLI)'
