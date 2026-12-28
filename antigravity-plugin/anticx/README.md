@@ -1,6 +1,6 @@
 # AntiCX Antigravity Plugin
 
-将 **AntiCX**（**「AI 额度」（AI Quota Meter）** + Codex ↔ Antigravity 对称协作、结构化独立盲审、免污染上下文共享与 `<= 10%` 低额度双向接力）打包为即装即用的 **Antigravity Plugin**。
+将 **AntiCX**（**「AI 额度」（AI Quota Meter）** + Codex ↔ Antigravity 对称协作、结构化独立盲审、免污染上下文共享与 `<= 15%` 低额度双向接力）打包为即装即用的 **Antigravity Plugin**。
 
 启用后对主 Agent 说“列出协作任务，展开查看实时执行过程”。接入新版 MCP 桥接且宿主支持 MCP Apps 时，可逐项展开查看。纯文本会话可跟随命令输出。[查看协作任务指南](../../docs/tasks.md)
 

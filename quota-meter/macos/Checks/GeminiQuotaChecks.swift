@@ -18,34 +18,64 @@ struct GeminiQuotaChecks {
         precondition(windows[1].reset == calendar.date(from: DateComponents(year: 2026, month: 12, day: 29,
                                                                             hour: 8, minute: 51)))
 
+        let screenshotTime = calendar.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 13, minute: 24))!
+        let reported = GeminiQuota.parse("""
+            Your plan's limits determine how much you can use Gemini over time. Learn more Updated 826 min ago Current usage
+            6% used
+            Resets at 01:51 Weekly limit 2% used Resets Dec 29 at 08:51 Use AI credits
+            """, now: screenshotTime)
+        let reportedWindows = reported.groups.flatMap(\.windows)
+        precondition(reportedWindows.map(\.display) == ["94%", "98%"])
+        precondition(reportedWindows[0].reset == calendar.date(from: DateComponents(year: 2026, month: 12, day: 27,
+                                                                                    hour: 1, minute: 51)))
+        precondition(MenuBarEntry.entries(from: [.gemini: reported], now: screenshotTime).last?.menuBarText == "G —")
+
         let chinese = GeminiQuota.parse("""
-            当前用量 当前用量
+            更新于 2 分钟前 当前用量 当前用量
             已使用 100％
             重置时间：今天 22:51 每週上限 90,5％ 已使用 12月29日下午 8:51 重設
             """, now: now).groups.flatMap(\.windows)
         precondition(chinese.map(\.remaining) == [0, 9.5])
+        precondition(chinese.map(\.sourceUpdatedAt) == [now.addingTimeInterval(-120), now.addingTimeInterval(-120)])
         precondition(chinese[0].reset == windows[0].reset)
         precondition(chinese[1].reset == calendar.date(from: DateComponents(year: 2026, month: 12, day: 29,
                                                                             hour: 20, minute: 51)))
+        let webText = "刚刚更新\n当前用量\ninfo\n已使用 8%\n重置时间：16:51\n每周限额\n重置时间：12月29日8:51\n已使用 4%"
+        let web = GeminiQuota.readWebUsage(webText, now: screenshotTime)
+        precondition(MenuBarEntry.entries(from: [.gemini: web], now: screenshotTime).last?.menuBarText == "G 5h 92% w 96%")
+        precondition(GeminiQuota.readWebUsage(webText.replacingOccurrences(of: "刚刚更新", with: "更新于 11 分钟前"),
+                                              now: screenshotTime).groups.isEmpty)
         precondition(GeminiQuota.parse("Current usage 3000% used Weekly limit Loading").groups.isEmpty)
         precondition(GeminiQuota.parse("Current usage Loading Use AI credits 99% used").groups.isEmpty)
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("quota.json")
+        let staleCache = GeminiQuotaCache(url: directory.appendingPathComponent("stale.json"))
+        let stale = staleCache.merge(reported, now: screenshotTime)
+        precondition(stale.groups.flatMap(\.windows).map(\.displayWithSource) == ["98%（缓存）"])
+        let unknown = GeminiQuota.parse("Current usage 0% used Weekly limit 0% used", now: screenshotTime)
+        let unknownResult = staleCache.merge(unknown, now: screenshotTime)
+        precondition(unknownResult.groups.flatMap(\.windows).map(\.displayWithSource) == ["98%（缓存）"])
         precondition(GeminiQuotaCache(url: url).merge(english, now: now).groups.flatMap(\.windows).count == 2)
         let cache = GeminiQuotaCache(url: url)
+        let staleAfter = now.addingTimeInterval(8 * 60)
+        precondition(MenuBarEntry.entries(from: [.gemini: english], now: now).last?.menuBarText == "G 5h 100% w 83%")
+        precondition(MenuBarEntry.entries(from: [.gemini: english], now: staleAfter).last?.menuBarText == "G —")
         let unavailable = Reading(message: "授权提示", action: .allowAccessibility)
         let restored = cache.merge(unavailable, now: now.addingTimeInterval(60))
-        precondition(restored.groups.flatMap(\.windows).map(\.display) == ["100%", "83%"])
+        precondition(restored.groups.flatMap(\.windows).map(\.displayWithSource) == ["100%（缓存）", "83%（缓存）"])
+        precondition(MenuBarEntry.entries(from: [.gemini: restored]).last?.menuBarText == "G —")
         precondition(restored.action == .allowAccessibility && restored.message?.contains("授权提示") == true)
 
         let firstReset = windows[0].reset!
         let afterReset = cache.merge(unavailable, now: firstReset)
         precondition(afterReset.groups.flatMap(\.windows).map(\.kind) == [.weekly])
-        let partial = GeminiQuota.parse("Current usage 25% used", now: firstReset)
+        let partial = GeminiQuota.parse("Updated just now Current usage 25% used", now: firstReset)
         let updated = cache.merge(partial, now: firstReset)
-        precondition(updated.groups.flatMap(\.windows).map(\.display) == ["75%", "83%"])
+        precondition(updated.groups.flatMap(\.windows).map(\.displayWithSource) == ["75%", "83%（缓存）"])
+        let entry = MenuBarEntry.entries(from: [.gemini: updated], now: firstReset).last
+        precondition(entry?.menuBarText == "G 5h 75%" && entry?.weeklyRemaining == nil)
         let afterMaximumAge = cache.merge(unavailable, now: firstReset.addingTimeInterval(5 * 3600))
         precondition(afterMaximumAge.groups.flatMap(\.windows).map(\.kind) == [.weekly])
         precondition(cache.merge(unavailable, now: windows[1].reset!).groups.isEmpty)

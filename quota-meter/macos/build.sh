@@ -6,7 +6,8 @@ build_dir="${PWD:h}/build"
 source "${PWD:h:h}/scripts/install-macos-lib.sh"
 output="$build_dir/AI 额度.app"
 mkdir -p "$build_dir/module-cache"
-key=$(anticx_macos_build_key "$PWD")
+gemini_web_runner="../../agentbridge-kit/current/gemini_web.mjs"
+key=$(anticx_macos_build_key "$PWD" "$gemini_web_runner")
 if [[ "${1:-}" == "--if-needed" ]] && anticx_macos_app_current "$output" "$key"; then
     print -r -- "$output"
     exit 0
@@ -22,12 +23,13 @@ print -r -- "$key" > "$app/Contents/Resources/BuildInputs.sha256"
     -module-cache-path "$build_dir/module-cache" \
     Sources/*.swift -o "$app/Contents/MacOS/QuotaMeter"
 /bin/cp Info.plist "$app/Contents/Info.plist"
+/bin/cp "$gemini_web_runner" "$app/Contents/Resources/gemini_web.mjs"
 
-if [[ -d Resources ]]; then
-    for asset in AppIcon.icns AppIconDark.png AppIconLight.png; do
-        [[ -f "Resources/$asset" ]] && /bin/cp "Resources/$asset" "$app/Contents/Resources/$asset"
-    done
-fi
+# The bundle icon is required for macOS notification banners.
+/bin/cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+for asset in AppIconDark.png AppIconLight.png; do
+    [[ -f "Resources/$asset" ]] && /bin/cp "Resources/$asset" "$app/Contents/Resources/$asset"
+done
 
 sign_with_local_identity() (
     umask 077
@@ -79,11 +81,12 @@ EOF
 if [[ -n "${QUOTA_METER_SIGN_IDENTITY:-}" ]]; then
     /usr/bin/codesign --force --sign "$QUOTA_METER_SIGN_IDENTITY" "$app"
 elif ! sign_with_local_identity; then
-    print -u2 'Warning: no local signing identity is available. macOS may request Accessibility again after rebuilding.'
-    /usr/bin/codesign --force --sign - "$app"
+    print -u2 'Could not sign with the AI Quota Meter local identity. The previous build was kept.'
+    print -u2 'Set QUOTA_METER_SIGN_IDENTITY=- explicitly to produce an ad hoc build.'
+    exit 1
 fi
 /usr/bin/codesign --verify --strict "$app"
-if [[ "$key" != "$(anticx_macos_build_key "$PWD")" ]]; then
+if [[ "$key" != "$(anticx_macos_build_key "$PWD" "$gemini_web_runner")" ]]; then
     print -u2 "Build inputs changed during compilation."
     exit 1
 fi

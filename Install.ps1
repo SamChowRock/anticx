@@ -123,6 +123,33 @@ if (-not $SkipCodex) {
         if ($LASTEXITCODE -ne 0) { throw 'Codex plugin installation failed.' }
         $Installed += 'Codex Plugin (anticx) -> anticx@anticx-local'
         $codexHomeDir = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+        $rulesSrc = Join-Path $RepoRoot 'antigravity-plugin/anticx/rules/AGENTS.md'
+        if (Test-Path -LiteralPath $rulesSrc -PathType Leaf) {
+            $null = New-Item -ItemType Directory -Force -Path $codexHomeDir
+            $agentsMd = Join-Path $codexHomeDir 'AGENTS.md'
+            $beginMarker = '<!-- anticx:rules:begin -->'
+            $endMarker = '<!-- anticx:rules:end -->'
+            $ruleBody = (Get-Content -LiteralPath $rulesSrc -Raw -Encoding UTF8).Trim()
+            $block = "$beginMarker`n$ruleBody`n$endMarker`n"
+            $existing = if (Test-Path -LiteralPath $agentsMd -PathType Leaf) { Get-Content -LiteralPath $agentsMd -Raw -Encoding UTF8 } else { '' }
+            $pattern = '(?s)' + [regex]::Escape($beginMarker) + '.*?' + [regex]::Escape($endMarker) + "\r?\n?"
+            if ([string]::IsNullOrWhiteSpace($existing)) {
+                $updated = $block
+            } elseif ([regex]::IsMatch($existing, $pattern)) {
+                $updated = [regex]::Replace($existing, $pattern, { param($m) $block }, 1)
+            } elseif ($existing.TrimStart().StartsWith('# AgentBridge 项目协作') -or $existing.TrimStart().StartsWith('# AntiCX 项目协作')) {
+                $backup = Join-Path $codexHomeDir ('AGENTS.md.anticx-backup.' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+                Copy-Item -LiteralPath $agentsMd -Destination $backup -Force
+                $updated = $block
+            } else {
+                $sep = if ($existing.EndsWith("`n`n")) { '' } elseif ($existing.EndsWith("`n")) { "`n" } else { "`n`n" }
+                $updated = $existing + $sep + $block
+            }
+            if ($updated -ne $existing) {
+                [IO.File]::WriteAllText($agentsMd, $updated, (New-Object Text.UTF8Encoding($false)))
+                $Installed += "Codex global rules -> $agentsMd"
+            }
+        }
         $roles = Join-Path $codexHomeDir 'agents'
         $null = New-Item -ItemType Directory -Force -Path $roles
         $role = Join-Path $roles 'anticx_observer.toml'

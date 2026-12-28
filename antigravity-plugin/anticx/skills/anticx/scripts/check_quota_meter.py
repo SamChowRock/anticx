@@ -88,6 +88,14 @@ def main() -> None:
     app_path = find_quota_meter_app()
     raw_toggle = read_pref(pref_dir, "auto-orchestration")
     toggle_enabled = (raw_toggle or "").lower() in {"on", "true", "1"}
+    raw_gemini_web = read_pref(pref_dir, "gemini-web-offload")
+    gemini_web_enabled = (raw_gemini_web or "").lower() in {"on", "true", "1"}
+    gemini_web_profile = pref_dir / "gemini-web-profile"
+    gemini_web_profile_ready = (gemini_web_profile / "Default").exists() or (gemini_web_profile / "Local State").exists()
+    gemini_web_model = (read_pref(pref_dir, "gemini-web-model") or "auto").lower()
+    if gemini_web_model not in {"auto", "helium", "neon"}:
+        gemini_web_model = "auto"
+    gemini_web_endpoint_active = (pref_dir / "gemini-web-endpoint.json").is_file()
 
     home = Path.home()
     codex_fallbacks = [
@@ -123,10 +131,16 @@ def main() -> None:
         "preferences_dir": str(pref_dir),
         "auto_orchestration": "on" if toggle_enabled else (raw_toggle or "unset"),
         "auto_orchestration_enabled": toggle_enabled,
+        "gemini_web_offload": "on" if gemini_web_enabled else (raw_gemini_web or "unset"),
+        "gemini_web_offload_enabled": gemini_web_enabled,
+        "gemini_web_model": gemini_web_model,
+        "gemini_web_profile_ready": gemini_web_profile_ready,
+        "gemini_web_endpoint_recorded": gemini_web_endpoint_active,
         "gemini_model": read_pref(pref_dir, "gemini-model") or "auto",
         "antigravity_model": read_pref(pref_dir, "antigravity-model") or "auto",
         "codex_bin": find_executable("codex", "CODEX_BIN", codex_fallbacks),
         "agy_bin": find_executable("agy", "AGY_BIN", agy_fallbacks),
+        "node_bin": find_executable("node", "NODE_BIN", [Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")]),
         "install_hint": None if app_path is not None else install_hint,
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))

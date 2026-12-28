@@ -16,7 +16,7 @@ import uuid
 
 import takeover as t
 
-NAMES = {"codex": "Codex", "gemini": "Gemini", "agy": "Antigravity"}
+NAMES = {"codex": "Codex", "gemini": "Gemini", "gemini-web": "Gemini 网页", "agy": "Antigravity"}
 LABELS = {"running": "运行中", "completed": "已完成", "cancelled": "已取消",
           "cancelling": "取消中", "failed": "失败", "timed_out": "超时", "interrupted": "已中断"}
 ACTIVE = {"running", "cancelling"}
@@ -31,6 +31,12 @@ def clean(value: str) -> str:
 def require_enabled() -> None:
     if not t.is_auto_orchestration_enabled():
         raise ValueError("AI 额度中的「自动编排」未开启，未执行协作操作。")
+
+
+def require_gemini_web_enabled() -> None:
+    require_enabled()
+    if not t.is_gemini_web_offload_enabled():
+        raise ValueError("AI 额度中的「Gemini 网页卸载」开关未开启，未执行 Gemini 网页任务。")
 
 
 def read_task(folder: Path, root: Path) -> Record | None:
@@ -122,7 +128,31 @@ def observe(folder: Path, root: Path, cursor: str | None, seconds: int) -> Recor
                         observer_name=f'anticx_{info["target"]}_{folder.name[:8]}',
                         cursor=f"{folder.name}:{position}", events=lines[-60:],
                         truncated=skipped or len(lines) > 60)
-        time.sleep(.25)
+        time.sleep(.12)
+
+
+def extract_gemini_web_conversation_url(folder: Path) -> str | None:
+    path = folder / "result.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        raw = path.read_text(encoding="utf8", errors="replace")
+    except OSError:
+        return None
+    pattern = re.compile(r"^https://gemini\.google\.com/(?:u/\d+/)?app/[A-Za-z0-9_-]{6,128}$")
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        res = item.get("result") if isinstance(item, dict) else None
+        url = res.get("conversation_url") if isinstance(res, dict) else None
+        if isinstance(url, str) and pattern.fullmatch(url.strip()):
+            return url.strip()
+    return None
 
 
 def answer(folder: Path, target: str) -> str:
@@ -159,6 +189,8 @@ def snapshot(folder: Path, info: Record, *, detail: bool = True, live: bool = Fa
     if detail:
         if info.get("question"):
             row["question"] = clean(info["question"])
+        if info.get("conversation_url"):
+            row["conversation_url"] = clean(info["conversation_url"])
         if info.get("files_touched") is not None:
             row["files_touched"] = [clean(x) for x in info["files_touched"]]
     return row
@@ -218,7 +250,7 @@ def emit(data: Record | list[Record], structured: bool) -> None:
 
 
 def review_command(args, target: str, model: str | None, prompt: str, folder: Path,
-                   env: dict[str, str]) -> tuple[list[str], str | None]:
+                   env: dict[str, str], *, conversation_url: str | None = None) -> tuple[list[str], str | None]:
     if target == "codex":
         cli = t.resolve_codex_bin(env)
         if not cli:
@@ -228,6 +260,27 @@ def review_command(args, target: str, model: str | None, prompt: str, folder: Pa
         if model:
             cmd.extend(["--model", model])
         return [*cmd, prompt], model
+    if target == "gemini-web":
+        require_gemini_web_enabled()
+        node = t.resolve_node_bin(env)
+        if not node:
+            raise ValueError("找不到 Node.js（需要 Node 22+ 以运行 Gemini 网页通道）。")
+        override_script = env.get("ANTICX_GEMINI_WEB_SCRIPT")
+        script = Path(override_script).expanduser() if override_script else Path(__file__).resolve().with_name("gemini_web.mjs")
+        if not script.is_file():
+            raise ValueError(f"找不到 Gemini 网页执行脚本：{script}")
+        web_model = model if model and model != "gemini-web" else ""
+        if not web_model:
+            pref = t.quota_meter_preferences_dir() / "gemini-web-model"
+            saved = pref.read_text(encoding="utf8").strip().lower() if pref.is_file() else ""
+            web_model = saved if saved in {"auto", "helium", "neon"} else "auto"
+        prompt_file = folder / "prompt.txt"
+        cmd = [str(node), str(script), "ask", "--prompt-file", str(prompt_file),
+               "--timeout", str(args.timeout), "--model", web_model]
+        if conversation_url:
+            cmd.extend(["--conversation-url", conversation_url,
+                        "--fallback-prompt-file", str(folder / "fallback_prompt.txt")])
+        return cmd, web_model
     if target == "gemini":
         pref = t.quota_meter_preferences_dir() / "gemini-model"
         model = model or (pref.read_text(encoding="utf8").strip() if pref.is_file() else "")
@@ -251,6 +304,8 @@ def review_worker() -> int:
     code = 1
     try:
         require_enabled()
+        if target == "gemini-web":
+            require_gemini_web_enabled()
         t.append_progress_line(log, f'{NAMES[target]} 开始只读复核')
         # Never mount the project or resume a write-capable CLI session.
         with tempfile.TemporaryDirectory(prefix="anticx-review-") as tmp:
@@ -258,13 +313,17 @@ def review_worker() -> int:
                 spec["cmd"], cwd=Path(tmp), env=os.environ.copy(), target=target,
                 stdout_path=folder / ("result.jsonl" if target == "codex" else "result.json"),
                 stderr_path=folder / "stderr.log", stderr_mode="w", progress_log_path=log,
-                on_summary=lambda _: None, deadline=deadline, poll_interval=.25)
+                on_summary=lambda _: None, deadline=deadline, poll_interval=.12)
         info["cancelled"] = (folder / "cancel.ack").exists()
         info["timed_out"] = code == 124 and time.monotonic() >= deadline
         if code == 0:
             info["answer"] = answer(folder, target)
             if not info["answer"]:
                 raise ValueError("对端未返回可核实的回复。")
+            if target == "gemini-web":
+                conv_url = extract_gemini_web_conversation_url(folder)
+                if conv_url:
+                    info["conversation_url"] = conv_url
         elif not info["cancelled"]:
             why = "超过执行时限" if info["timed_out"] else f"退出码 {code}"
             info["error"] = t.compact_one_line(why + " " + " ".join(events(folder, 1)), 300)
@@ -273,7 +332,8 @@ def review_worker() -> int:
         info["error"] = t.compact_one_line(str(exc))
     finally:
         # Only the redacted record and event log are needed for review replay.
-        for name in ("last_message.txt", "result.jsonl", "result.json", "stderr.log"):
+        for name in ("last_message.txt", "result.jsonl", "result.json", "stderr.log",
+                     "prompt.txt", "fallback_prompt.txt"):
             try:
                 (folder / name).unlink(missing_ok=True)
             except OSError:
@@ -307,10 +367,21 @@ def launch(args, root: Path, state: Path, parent: Record | None) -> Path:
     env = os.environ.copy()
     for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "GIT_DIR", "GIT_WORK_TREE", "PWD"):
         env.pop(k, None)
-    cmd, selected = review_command(args, target, model, prompt, folder, env)
+    parent_conv_url = parent.get("conversation_url") if (parent and target == "gemini-web") else None
+    cmd, selected = review_command(
+        args, target, model, prompt, folder, env, conversation_url=parent_conv_url)
     require_enabled()
+    if target == "gemini-web":
+        require_gemini_web_enabled()
     t.prune_stale_run_dirs(state)
     folder.mkdir(mode=0o700)
+    if target == "gemini-web":
+        if parent_conv_url:
+            direct_prompt = "只读复核。延续当前对话并仅根据下列材料回答，不读取其他文件，不修改任何内容。\n本轮问题：" + question
+            t.atomic_write_text(folder / "prompt.txt", direct_prompt)
+            t.atomic_write_text(folder / "fallback_prompt.txt", prompt)
+        else:
+            t.atomic_write_text(folder / "prompt.txt", prompt)
     payload = json.dumps({"cmd": cmd, "folder": str(folder)}, ensure_ascii=False).encode("utf8")
     worker = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), "--worker"], cwd=folder, env=env,
@@ -367,7 +438,7 @@ def follow(folder: Path, root: Path, seconds: int, stream: bool, progress: bool 
                     offset += len(chunk)
         if done:
             return snapshot(folder, info)
-        time.sleep(.25)
+        time.sleep(.12)
 
 
 def main() -> int:

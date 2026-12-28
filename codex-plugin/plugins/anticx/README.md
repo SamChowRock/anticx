@@ -1,6 +1,6 @@
 # AntiCX Codex Plugin
 
-将 **AntiCX**（**「AI 额度」（AI Quota Meter）** + Codex ↔ Antigravity 对称协作、结构化独立盲审、免污染上下文共享与 `<= 10%` 低额度双向接力）打包为标准 **OpenAI Codex Plugin** 与本地/Git Marketplace 目录。
+将 **AntiCX**（**「AI 额度」（AI Quota Meter）** + Codex ↔ Antigravity 对称协作、结构化独立盲审、免污染上下文共享与 `<= 15%` 低额度双向接力）打包为标准 **OpenAI Codex Plugin** 与本地/Git Marketplace 目录。
 
 启用后对主 Agent 说“列出协作任务，展开查看实时执行过程”。接入新版 MCP 桥接且宿主支持 MCP Apps 时，可逐项展开查看。纯文本会话可跟随命令输出。[查看协作任务指南](../../../docs/tasks.md)
 
@@ -50,7 +50,7 @@ codex plugin add anticx@anticx-local
 
 1. 运行 **「AI 额度」（AI Quota Meter）**（见仓库根目录 [README.md](../../../README.md)），并按需登录 `codex` 与 `agy`。
 2. 在「AI 额度」面板顶部开启 **「自动编排」** 开关（默认关闭；关闭时本插件所有工具自动静默，不触发跨 Agent 调用）。
-3. 如需在项目或用户级始终启用前置规则，可将 [antigravity-plugin/anticx/rules/AGENTS.md](../../../antigravity-plugin/anticx/rules/AGENTS.md) 合并至 `~/.codex/AGENTS.md` 或仓库 `AGENTS.md`。
+3. 通过 `codex-plugin/install.sh`、`install.sh` 或 `Install.ps1` 安装时，会自动在 `~/.codex/AGENTS.md` 中幂等维护 `<!-- anticx:rules:begin --> ... <!-- anticx:rules:end -->` 协作规则块（保留原有自定义规则）；手动安装时也可将 [antigravity-plugin/anticx/rules/AGENTS.md](../../../antigravity-plugin/anticx/rules/AGENTS.md) 合并至 `~/.codex/AGENTS.md` 或仓库 `AGENTS.md`。
 
 ## 可选：启用 MCP 上下文与桥接工具
 

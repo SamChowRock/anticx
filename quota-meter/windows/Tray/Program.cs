@@ -35,6 +35,7 @@ internal sealed class Tray : ApplicationContext
     private readonly Dictionary<Provider, PanelEntry> entries = Enum.GetValues<Provider>()
         .ToDictionary(provider => provider, _ => new PanelEntry(QuotaReport.Unavailable("正在读取…"), new([], new(null, null))));
     private readonly ToolStripMenuItem orchestrationMenuItem = new("自动编排");
+    private readonly ToolStripMenuItem geminiWebMenuItem = new("Gemini 网页卸载");
     private readonly HashSet<string> notifiedTakeoverIds = new(StringComparer.Ordinal);
     private IReadOnlyList<TakeoverItem> takeovers = [];
     private DateTime lastTakeoverWriteUtc;
@@ -43,6 +44,9 @@ internal sealed class Tray : ApplicationContext
     private readonly GeminiQuotaCache geminiCache = new();
     private bool autoOrchestration;
     private string? orchestrationStatus;
+    private bool geminiWebOffload;
+    private string geminiWebModel = "auto";
+    private string? geminiWebStatus;
     private bool busy;
     private bool loadingModels;
     private bool savingModel;
@@ -51,6 +55,8 @@ internal sealed class Tray : ApplicationContext
     public Tray()
     {
         autoOrchestration = preferences.ReadAutoOrchestration();
+        geminiWebOffload = preferences.ReadGeminiWebOffload();
+        geminiWebModel = preferences.ReadGeminiWebModel();
         takeovers = preferences.ReadTakeovers();
         foreach (var finished in takeovers.Where(t => t.IsTerminal))
             notifiedTakeoverIds.Add(finished.Id);
@@ -59,6 +65,8 @@ internal sealed class Tray : ApplicationContext
         menu.Items.Add("打开 AI 额度", null, (_, _) => ShowPanel());
         orchestrationMenuItem.Click += (_, _) => SetAutoOrchestration(!autoOrchestration);
         menu.Items.Add(orchestrationMenuItem);
+        geminiWebMenuItem.Click += (_, _) => SetGeminiWebOffload(!geminiWebOffload);
+        menu.Items.Add(geminiWebMenuItem);
         menu.Items.Add("刷新", null, async (_, _) => await RefreshAsync());
         menu.Items.Add("退出", null, (_, _) => ExitThread());
         icon.ContextMenuStrip = menu;
@@ -71,6 +79,9 @@ internal sealed class Tray : ApplicationContext
         panel.RefreshRequested += async () => await RefreshAsync();
         panel.ModelRequested += async (provider, model, effort) => await SelectAsync(provider, model, effort);
         panel.AutoOrchestrationChanged += SetAutoOrchestration;
+        panel.GeminiWebOffloadChanged += SetGeminiWebOffload;
+        panel.GeminiWebModelChanged += SetGeminiWebModel;
+        panel.GeminiWebLoginRequested += OpenGeminiWebLogin;
         panel.ClearTakeoversRequested += ClearFinishedTakeovers;
         panel.ImportRequested += ImportGemini;
         panel.ExitRequested += ExitThread;
@@ -106,6 +117,8 @@ internal sealed class Tray : ApplicationContext
         busy = true;
         loadingModels = true;
         autoOrchestration = preferences.ReadAutoOrchestration();
+        geminiWebOffload = preferences.ReadGeminiWebOffload();
+        geminiWebModel = preferences.ReadGeminiWebModel();
         PollTakeovers();
         Render();
         try
@@ -211,6 +224,53 @@ internal sealed class Tray : ApplicationContext
         Render();
     }
 
+    private void SetGeminiWebOffload(bool enabled)
+    {
+        if (exiting || enabled == geminiWebOffload) return;
+        try
+        {
+            preferences.SaveGeminiWebOffload(enabled);
+            geminiWebOffload = enabled;
+            geminiWebStatus = null;
+        }
+        catch (Exception error) when (Codex.Expected(error))
+        {
+            geminiWebStatus = "未能保存 Gemini 网页卸载开关。";
+        }
+        Render();
+    }
+
+    private void SetGeminiWebModel(string mode)
+    {
+        if (exiting || mode == geminiWebModel) return;
+        try
+        {
+            preferences.SaveGeminiWebModel(mode);
+            geminiWebModel = preferences.ReadGeminiWebModel();
+            geminiWebStatus = null;
+        }
+        catch (Exception error) when (Codex.Expected(error))
+        {
+            geminiWebStatus = "未能保存 Gemini 网页模式。";
+        }
+        Render();
+    }
+
+    private void OpenGeminiWebLogin()
+    {
+        if (exiting) return;
+        try
+        {
+            preferences.OpenGeminiWebLogin();
+            geminiWebStatus = "已打开专用登录窗口，完成后关闭该窗口即可后台运行。";
+        }
+        catch (Exception error) when (Codex.Expected(error))
+        {
+            geminiWebStatus = error.Message;
+        }
+        Render();
+    }
+
     private DateTime GetTakeoverWriteUtc() =>
         File.Exists(preferences.ActiveTakeoversPath) ? File.GetLastWriteTimeUtc(preferences.ActiveTakeoversPath) : DateTime.MinValue;
 
@@ -249,8 +309,10 @@ internal sealed class Tray : ApplicationContext
     private void Render()
     {
         orchestrationMenuItem.Checked = autoOrchestration;
+        geminiWebMenuItem.Checked = geminiWebOffload;
         panel.Render(entries, busy, checkedAt, autoOrchestration, orchestrationStatus, takeovers,
-            modelBusy: loadingModels || savingModel);
+            modelBusy: loadingModels || savingModel, geminiWebOffload: geminiWebOffload,
+            geminiWebStatus: geminiWebStatus, geminiWebModel: geminiWebModel);
         var agyQuota = entries[Provider.Antigravity].Quota;
         var splitAgy = agyQuota.HasGroup(QuotaGroupKind.AntigravityGemini) && agyQuota.HasGroup(QuotaGroupKind.AntigravityCC);
         double?[] values;

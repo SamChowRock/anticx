@@ -216,6 +216,41 @@ def is_auto_orchestration_enabled() -> bool:
     return value in {"on", "true", "1"}
 
 
+def is_gemini_web_offload_enabled() -> bool:
+    preference = quota_meter_preferences_dir() / "gemini-web-offload"
+    try:
+        value = preference.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return False
+    return value in {"on", "true", "1"}
+
+
+def resolve_node_bin(env: dict[str, str] | None = None) -> Path | None:
+    override = (env or os.environ).get("ANTICX_NODE_BIN") or (env or os.environ).get("NODE_BIN")
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        return None
+    path_env = (env or os.environ).get("PATH")
+    found = shutil.which("node", path=path_env)
+    if found:
+        return Path(found)
+    home = Path.home()
+    fallbacks = [
+        Path("/opt/homebrew/bin/node"),
+        Path("/usr/local/bin/node"),
+        home / ".local/bin/node",
+    ]
+    if sys.platform == "win32":
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        fallbacks = [program_files / "nodejs/node.exe", *fallbacks]
+    for fb in fallbacks:
+        if fb.is_file() and os.access(fb, os.X_OK):
+            return fb
+    return None
+
+
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -2161,7 +2196,17 @@ def summarize_agy_output_line(line: str) -> tuple[str | None, str | None]:
     if isinstance(parsed, dict):
         event = parsed.get("event")
         if event == "init":
+            msg = parsed.get("message")
+            if isinstance(msg, str) and msg.strip():
+                redacted = redact_secrets(msg.strip())
+                return f"[Antigravity] {redacted}", compact_one_line(redacted, 72)
             return "[Antigravity] 会话已初始化", "Antigravity 会话已启动"
+        if event == "delta":
+            delta_text = parsed.get("text")
+            if isinstance(delta_text, str) and delta_text.strip():
+                redacted = redact_secrets(delta_text.strip())
+                return f"[Antigravity] {redacted}", compact_one_line(redacted, 72)
+            return None, None
         if event == "step_update":
             upd = parsed.get("step_update")
             if not isinstance(upd, dict):
@@ -2320,6 +2365,8 @@ def run_monitored_command(
                 log_line, short_summary = summarize_agy_output_line(raw_line)
                 if target == "gemini" and log_line:
                     log_line = log_line.replace("[Antigravity]", "[Gemini]", 1)
+                elif target == "gemini-web" and log_line:
+                    log_line = log_line.replace("[Antigravity]", "[Gemini 网页]", 1)
                 if log_line:
                     append_progress_line(progress_log_path, log_line)
                 emit_summary(short_summary, force=force)
@@ -2572,7 +2619,7 @@ def run_worker(spec_path: Path) -> int:
                 cascade_prompt = (
                     f"前序接力目标 {agent_display_name(target)} 因额度/限流中断（{quota_evidence}），"
                     f"现已自动转交由 {agent_display_name(cascade_target)} 单次接力继续。"
-                    f"请阅读 AGENTS.md、交接记录 {rel_h} 以及最新快照 {rel_p}，"
+                    f"若仓库存在 AGENTS.md 则先阅读，遵循已安装的 anticx Skill，并阅读交接记录 {rel_h} 以及最新快照 {rel_p}，"
                     "核对分支、HEAD 和已有改动（含前序未提交修改），继续完成剩余工作并执行相关测试，"
                     "将进度与决策写回 .anticx/checkpoint.json，避免再次套娃派发其他写入方。"
                 )
@@ -3503,7 +3550,7 @@ def run_takeover_cli(argv: list[str]) -> int:
         rel_pack = context_pack.relative_to(root).as_posix()
 
         full_prompt = (
-            f"阅读 AGENTS.md、交接记录 {rel_handoff} 以及自动上下文快照 {rel_pack}"
+            f"若仓库存在 AGENTS.md 则先阅读，遵循已安装的 anticx Skill，并阅读交接记录 {rel_handoff} 以及自动上下文快照 {rel_pack}"
             "（需要更多细节时使用 get_checkpoint 或 read_handoff_transcript 核对当前工作区记录）。"
             "核对分支、HEAD 和已有改动，在交接授权的项目范围内继续剩余工作。"
             "保留已有修改，按项目约定执行相关测试，将实际进度、关键决策和验证结果及时写回交接记录与 .anticx/checkpoint.json。"

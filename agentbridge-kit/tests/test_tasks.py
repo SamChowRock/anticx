@@ -418,6 +418,239 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"review fin
         self.toggle.write_text("off")
         self.assertTrue(self.rpc("anticx_tasks",action="list")["isError"])
 
+    def test_gemini_web_offload_switch_and_streaming(self):
+        gemini_toggle = self.toggle.parent / "gemini-web-offload"
+        # Switch defaults to off: both tasks.py, bridge.mjs and gemini_web.mjs reject execution.
+        res_off = self.task("ask", "gemini-web", "检查重试方案", "--host", "codex", check=False)
+        self.assertNotEqual(res_off.returncode, 0)
+        self.assertIn("Gemini 网页卸载", res_off.stderr)
+        rpc_off = self.rpc("anticx_ask", host="codex", target="gemini-web", question="检查重试方案")
+        self.assertTrue(rpc_off["isError"])
+        self.assertIn("Gemini 网页卸载", rpc_off["content"][0]["text"])
+        direct_off = self.command("node", str(KIT / "gemini_web.mjs"), "ask", "--prompt", "hi", check=False)
+        self.assertNotEqual(direct_off.returncode, 0)
+        self.assertIn("Gemini 网页卸载", direct_off.stderr)
+
+        # Turn on Gemini Web Offload and verify configured model + conversation_url follow-up continuation.
+        gemini_toggle.write_text("on\n", encoding="utf8")
+        (self.toggle.parent / "gemini-web-model").write_text("neon\n", encoding="utf8")
+        calls_log = self.home / "gemini_web_calls.jsonl"
+        fake_web = self.home / "fake_gemini_web.mjs"
+        fake_web.write_text(
+            "import { appendFileSync, readFileSync } from 'node:fs';\n"
+            "const arg = (flag) => { const i = process.argv.indexOf(flag); return i > 0 ? process.argv[i + 1] : ''; };\n"
+            "const prompt = arg('--prompt-file') ? readFileSync(arg('--prompt-file'), 'utf8') : '';\n"
+            "const fallback = arg('--fallback-prompt-file') ? readFileSync(arg('--fallback-prompt-file'), 'utf8') : '';\n"
+            "const model = arg('--model');\n"
+            "const conv = arg('--conversation-url');\n"
+            f"appendFileSync({json.dumps(str(calls_log))}, JSON.stringify({{ model, conv, prompt, hasFallback: fallback.length > 0 }}) + '\\n');\n"
+            "const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');\n"
+            "emit({ event: 'init', warm: Boolean(conv), message: '已复用常驻无头通道' });\n"
+            "emit({ event: 'delta', text: '第一段分析：幂等键必须在首次下单前生成。' });\n"
+            "emit({ event: 'delta', text: '第二段分析：重试需设置退避上限。' });\n"
+            "emit({ event: 'result', result: { status: 'completed', model, conversation_url: 'https://gemini.google.com/app/conv9876543210ab', response: '完整盲审结论：复用幂等键并限制重试次数。（已收到 ' + prompt.length + ' 字）' } });\n",
+            encoding="utf8",
+        )
+        self.env["ANTICX_GEMINI_WEB_SCRIPT"] = str(fake_web)
+
+        row = self.record("ask", "gemini-web", "检查重试方案", "--host", "codex", "--follow")
+        self.assertEqual(row["state"], "completed")
+        self.assertEqual(row["target"], "gemini-web")
+        self.assertEqual(row["model"], "neon")
+        self.assertIn("复用幂等键", row["answer"])
+        self.assertEqual(row.get("conversation_url"), "https://gemini.google.com/app/conv9876543210ab")
+        self.assertFalse((self.state / row["id"] / "prompt.txt").exists())
+
+        replay = self.record("replay", row["id"])
+        joined_events = "\n".join(replay["events"])
+        self.assertIn("[Gemini 网页]", joined_events)
+        self.assertIn("第一段分析", joined_events)
+        self.assertIn("第二段分析", joined_events)
+
+        # Follow-up reuses conversation_url with a concise prompt + fallback_prompt.txt, then cleans both up.
+        fu_row = self.record("followup", row["id"], "补充检查退避抖动", "--follow")
+        self.assertEqual(fu_row["state"], "completed")
+        self.assertEqual(fu_row["model"], "neon")
+        self.assertFalse((self.state / fu_row["id"] / "prompt.txt").exists())
+        self.assertFalse((self.state / fu_row["id"] / "fallback_prompt.txt").exists())
+        recorded_calls = [json.loads(line) for line in calls_log.read_text(encoding="utf8").splitlines()]
+        self.assertEqual(len(recorded_calls), 2)
+        self.assertEqual(recorded_calls[0]["model"], "neon")
+        self.assertEqual(recorded_calls[0]["conv"], "")
+        self.assertEqual(recorded_calls[1]["conv"], "https://gemini.google.com/app/conv9876543210ab")
+        self.assertTrue(recorded_calls[1]["hasFallback"])
+        self.assertNotIn("上轮问题与回复", recorded_calls[1]["prompt"])
+
+        check_out = json.loads(self.command(sys.executable, str(KIT / "check_quota_meter.py")).stdout)
+        self.assertTrue(check_out["gemini_web_offload_enabled"])
+        self.assertEqual(check_out["gemini_web_model"], "neon")
+
+        # Follow-up must also respect the switch.
+        gemini_toggle.write_text("off\n", encoding="utf8")
+        fu_off = self.task("followup", row["id"], "如何写测试", check=False)
+        self.assertNotEqual(fu_off.returncode, 0)
+        self.assertIn("Gemini 网页卸载", fu_off.stderr)
+
+    def test_gemini_web_warm_endpoint_fast_paste_and_stop(self):
+        gemini_toggle = self.toggle.parent / "gemini-web-offload"
+        gemini_toggle.write_text("on\n", encoding="utf8")
+        harness = self.home / "cdp_mock_harness.mjs"
+        harness.write_text(
+            "import { createHash } from 'node:crypto';\n"
+            "import { spawn } from 'node:child_process';\n"
+            "import { existsSync, mkdirSync, writeFileSync } from 'node:fs';\n"
+            "import { createServer } from 'node:net';\n"
+            "import { join } from 'node:path';\n"
+            "const prefDir = process.env.ANTICX_PREFERENCES_DIR;\n"
+            "const script = process.argv[2];\n"
+            "let step = 0;\n"
+            "let pastedPrompt = '';\n"
+            "let tempChatClicked = false;\n"
+            "let browserClosed = false;\n"
+            "let quotaNavigated = false;\n"
+            "let quotaTabClosed = false;\n"
+            "const encodeWsText = (text) => {\n"
+            "  const payload = Buffer.from(text, 'utf8');\n"
+            "  const header = payload.length < 126\n"
+            "    ? Buffer.from([0x81, payload.length])\n"
+            "    : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);\n"
+            "  return Buffer.concat([header, payload]);\n"
+            "};\n"
+            "const sockets = new Set();\n"
+            "const server = createServer((sock) => {\n"
+            "  sockets.add(sock);\n"
+            "  sock.on('close', () => sockets.delete(sock));\n"
+            "  let wsMode = false;\n"
+            "  let buf = Buffer.alloc(0);\n"
+            "  const processBuf = () => {\n"
+            "    if (!wsMode) {\n"
+            "      const sep = buf.indexOf('\\r\\n\\r\\n');\n"
+            "      if (sep < 0) return;\n"
+            "      const head = buf.subarray(0, sep).toString('utf8');\n"
+            "      buf = buf.subarray(sep + 4);\n"
+            "      const firstLine = head.split('\\r\\n')[0];\n"
+            "      if (/upgrade:\\s*websocket/i.test(head)) {\n"
+            "        const key = (/sec-websocket-key:\\s*([^\\r\\n]+)/i.exec(head) || [])[1]?.trim();\n"
+            "        const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');\n"
+            "        sock.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');\n"
+            "        wsMode = true;\n"
+            "        if (buf.length > 0) processBuf();\n"
+            "        return;\n"
+            "      }\n"
+            "      const port = server.address().port;\n"
+            "      let body = '{}';\n"
+            "      if (firstLine.includes('/json/version')) {\n"
+            "        body = JSON.stringify({ 'User-Agent': 'Mozilla/5.0 HeadlessChrome/159.0.0.0', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/mock` });\n"
+            "      } else if (firstLine.includes('/json/list')) {\n"
+            "        body = JSON.stringify([{ id: 'tab-warm-1', type: 'page', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab-warm-1` }]);\n"
+            "      } else if (firstLine.includes('/json/new')) {\n"
+            "        body = JSON.stringify({ id: 'tab-new-1', type: 'page', url: 'about:blank', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab-new-1` });\n"
+            "      } else if (firstLine.includes('/json/close/tab-new-1')) {\n"
+            "        quotaTabClosed = true;\n"
+            "      }\n"
+            "      sock.end(`HTTP/1.1 200 OK\\r\\nConnection: close\\r\\nContent-Type: application/json\\r\\nContent-Length: ${Buffer.byteLength(body)}\\r\\n\\r\\n${body}`);\n"
+            "      return;\n"
+            "    }\n"
+            "    while (buf.length >= 2) {\n"
+            "      const opcode = buf[0] & 0x0f;\n"
+            "      if (opcode === 0x08) { sock.end(); return; }\n"
+            "      let len = buf[1] & 0x7f;\n"
+            "      let offset = 2;\n"
+            "      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); offset = 4; }\n"
+            "      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); offset = 10; }\n"
+            "      const masked = Boolean(buf[1] & 0x80);\n"
+            "      const total = offset + (masked ? 4 : 0) + len;\n"
+            "      if (buf.length < total) return;\n"
+            "      const raw = Buffer.from(buf.subarray(offset + (masked ? 4 : 0), total));\n"
+            "      if (masked) { const mask = buf.subarray(offset, offset + 4); for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i & 3]; }\n"
+            "      buf = buf.subarray(total);\n"
+            "      const msg = JSON.parse(raw.toString('utf8'));\n"
+            "      let result = {};\n"
+            "      if (msg.method === 'Page.navigate' && msg.params?.url === 'https://gemini.google.com/usage') quotaNavigated = true;\n"
+            "      if (msg.method === 'Browser.close') {\n"
+            "        browserClosed = true;\n"
+            "        setTimeout(() => { for (const s of sockets) s.destroy(); server.close(); }, 20);\n"
+            "      }\n"
+            "      if (msg.method === 'Runtime.evaluate') {\n"
+            "        const expr = String(msg.params?.expression || '');\n"
+            "        if (expr.includes('function inspectUsagePage')) {\n"
+            "          result = { result: { value: { status: 'ok', text: 'Updated just now Current usage 8% used' } } };\n"
+            "        } else if (expr.includes('__anticxBusy = true')) {\n"
+            "          result = { result: { value: true } };\n"
+            "        } else if (expr.includes('temp-chat-button') && !expr.includes('currentModeLabel')) {\n"
+            "          if (expr.includes('btn.click()')) {\n"
+            "            tempChatClicked = true;\n"
+            "            result = { result: { value: { found: true, active: false, clicked: true } } };\n"
+            "          } else {\n"
+            "            result = { result: { value: tempChatClicked } };\n"
+            "          }\n"
+            "        } else if (expr.includes('ClipboardEvent')) {\n"
+            "          pastedPrompt = expr;\n"
+            "          result = { result: { value: { ok: true, method: 'paste', length: 18 } } };\n"
+            "        } else if (expr.includes('sendSelectors')) {\n"
+            "          result = { result: { value: { clicked: true, selector: 'button.send-button' } } };\n"
+            "        } else if (expr === \"String(location.href || '')\") {\n"
+            "          result = { result: { value: 'https://gemini.google.com/app/mockconv123456' } };\n"
+            "        } else if (expr.includes('currentModeLabel')) {\n"
+            "          step += 1;\n"
+            "          const state = step <= 2\n"
+            "            ? { readyState: 'complete', href: 'https://gemini.google.com/app', hasInput: true, authBlocked: false, responseCount: 0, lastResponse: '', thoughtText: '', generating: false, hasActionBar: false, currentModeLabel: '自动', tempChatActive: tempChatClicked }\n"
+            "            : step === 3\n"
+            "              ? { readyState: 'complete', href: 'https://gemini.google.com/app', hasInput: true, authBlocked: false, responseCount: 1, lastResponse: '', thoughtText: '拆解锁冲突与常驻方案', generating: true, hasActionBar: false, currentModeLabel: '自动', tempChatActive: true }\n"
+            "              : step === 4\n"
+            "                ? { readyState: 'complete', href: 'https://gemini.google.com/app', hasInput: true, authBlocked: false, responseCount: 1, lastResponse: '优化结论：', thoughtText: '拆解锁冲突与常驻方案', generating: true, hasActionBar: false, currentModeLabel: '自动', tempChatActive: true }\n"
+            "                : { readyState: 'complete', href: 'https://gemini.google.com/app', hasInput: true, authBlocked: false, responseCount: 1, lastResponse: '优化结论：复用预热标签页可秒回。', thoughtText: '拆解锁冲突与常驻方案', generating: false, hasActionBar: true, currentModeLabel: '自动', tempChatActive: true };\n"
+            "          result = { result: { value: state } };\n"
+            "        }\n"
+            "      }\n"
+            "      sock.write(encodeWsText(JSON.stringify({ id: msg.id, result })));\n"
+            "    }\n"
+            "  };\n"
+            "  sock.on('data', (chunk) => { buf = Buffer.concat([buf, chunk]); processBuf(); });\n"
+            "});\n"
+            "await new Promise((r) => server.listen(0, '127.0.0.1', r));\n"
+            "const port = server.address().port;\n"
+            "const epFile = join(prefDir, 'gemini-web-endpoint.json');\n"
+            "const profile = join(prefDir, 'gemini-web-profile');\n"
+            "mkdirSync(profile);\n"
+            "writeFileSync(join(profile, 'Local State'), '{}');\n"
+            "writeFileSync(epFile, JSON.stringify({ cdp_url: `http://127.0.0.1:${port}`, port, pid: null, headful: false, profile_dir: profile }));\n"
+            "const runCmd = (...args) => new Promise((resolve) => {\n"
+            "  const child = spawn(process.execPath, [script, ...args], { env: process.env });\n"
+            "  let out = '', err = '';\n"
+            "  child.stdout.on('data', (d) => out += d);\n"
+            "  child.stderr.on('data', (d) => err += d);\n"
+            "  child.on('close', (code) => resolve({ code, out, err }));\n"
+            "});\n"
+            "const quotaRes = await runCmd('quota', '--timeout', '5');\n"
+            "const quotaCheck = { visited: quotaNavigated, closed: quotaTabClosed, untouched: !tempChatClicked && !pastedPrompt };\n"
+            "const askRes = await runCmd('ask', '--prompt', '第一行\\n  第二行缩进');\n"
+            "const stopRes = await runCmd('stop', '--headless-only');\n"
+            "server.close();\n"
+            "console.log(JSON.stringify({ quotaRes, quotaCheck, askCode: askRes.code, askLines: askRes.out.trim().split('\\n').map(JSON.parse), hasPaste: pastedPrompt.includes('第二行缩进'), tempChatClicked, stopCode: stopRes.code, browserClosed, epRemoved: !existsSync(epFile) }));\n"
+            "process.exit(0);\n",
+            encoding="utf8",
+        )
+        out = json.loads(self.command("node", str(harness), str(KIT / "gemini_web.mjs")).stdout)
+        self.assertEqual(out["quotaRes"]["code"], 0)
+        self.assertEqual(json.loads(out["quotaRes"]["out"])["status"], "ok")
+        self.assertEqual(out["quotaCheck"], {"visited": True, "closed": True, "untouched": True})
+        self.assertEqual(out["askCode"], 0)
+        self.assertTrue(out["hasPaste"])
+        self.assertTrue(out["tempChatClicked"])
+        self.assertTrue(out["askLines"][0]["warm"])
+        deltas = [ev["text"] for ev in out["askLines"] if ev.get("event") == "delta"]
+        self.assertTrue(any("💭" in d and "拆解锁冲突" in d for d in deltas), deltas)
+        self.assertTrue(any("复用预热标签页可秒回" in d for d in deltas), deltas)
+        final_ev = out["askLines"][-1]
+        self.assertEqual(final_ev["event"], "result")
+        self.assertTrue(final_ev["result"]["temporary_chat"])
+        self.assertNotIn("conversation_url", final_ev["result"])
+        self.assertEqual(out["stopCode"], 0)
+        self.assertTrue(out["browserClosed"])
+        self.assertTrue(out["epRemoved"])
+
+
     @unittest.skipUnless(os.name == "posix", "fixture uses sh")
     def test_bridge_managed_review_and_cancel_followup(self):
         self.fake_cli("""

@@ -110,6 +110,16 @@ try
     Check(preferences.ReadAutoOrchestration(), "Auto orchestration enables cleanly");
     preferences.SaveAutoOrchestration(false);
     Check(!preferences.ReadAutoOrchestration(), "Auto orchestration disables cleanly");
+    Check(!preferences.ReadGeminiWebOffload(), "Gemini web offload defaults to off");
+    preferences.SaveGeminiWebOffload(true);
+    Check(preferences.ReadGeminiWebOffload(), "Gemini web offload enables cleanly");
+    Check(preferences.ReadGeminiWebModel() == "auto", "Gemini web mode defaults to auto");
+    preferences.SaveGeminiWebModel("neon");
+    Check(preferences.ReadGeminiWebModel() == "neon", "Gemini web mode persists neon");
+    File.WriteAllText(preferences.GeminiWebEndpointPath, """{"cdp_url":"http://127.0.0.1:9222","port":9222,"pid":-1,"headful":false}""");
+    preferences.SaveGeminiWebOffload(false);
+    Check(!preferences.ReadGeminiWebOffload() && !File.Exists(preferences.GeminiWebEndpointPath),
+        "Disabling Gemini web offload stops and clears warm headless endpoint");
 
     File.WriteAllText(preferences.ActiveTakeoversPath, """
         {

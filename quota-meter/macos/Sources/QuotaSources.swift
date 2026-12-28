@@ -17,9 +17,12 @@ struct QuotaWindow: Identifiable, Sendable {
     var count: Double? = nil
     var reset: Date? = nil
     var resetText: String? = nil
+    var isCached = false
+    var sourceUpdatedAt: Date? = nil
 
     var id: String { title }
     var hasValue: Bool { remaining != nil || count != nil }
+    var displayWithSource: String { isCached ? "\(display)（缓存）" : display }
 
     var display: String {
         if let remaining {
@@ -156,8 +159,10 @@ struct MenuBarEntry: Sendable, Identifiable {
         return includeSign ? "\(number)%" : number
     }
 
-    static func entries(from readings: [Provider: Reading]) -> [MenuBarEntry] {
+    static func entries(from readings: [Provider: Reading], now: Date = .now) -> [MenuBarEntry] {
         let agy = readings[.antigravity]
+        let geminiWindows = readings[.gemini]?.groups.flatMap(\.windows).filter { $0.isCurrentGemini(at: now) } ?? []
+        let gemini = QuotaGroup(name: "", windows: geminiWindows)
         return [
             MenuBarEntry(
                 code: "Cx",
@@ -176,16 +181,16 @@ struct MenuBarEntry: Sendable, Identifiable {
             MenuBarEntry(
                 code: "G",
                 title: "Gemini",
-                summary: readings[.gemini]?.menuBarSummary ?? "—",
-                primaryRemaining: readings[.gemini]?.primaryRemaining,
-                weeklyRemaining: readings[.gemini]?.weeklyRemaining
+                summary: gemini.menuBarSummary,
+                primaryRemaining: gemini.primaryRemaining,
+                weeklyRemaining: gemini.weeklyRemaining
             ),
         ]
     }
 }
 
 enum QuotaAction: Sendable {
-    case allowAccessibility, openGemini, copyAntigravityLogin, antigravityDocs
+    case allowAccessibility, openGemini, geminiWebLogin, copyAntigravityLogin, antigravityDocs
 }
 
 enum Provider: String, CaseIterable, Sendable {

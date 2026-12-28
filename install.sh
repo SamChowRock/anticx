@@ -106,6 +106,7 @@ if [[ "$SKIP_APP" == 0 && "$(uname -s)" == Darwin ]]; then
     trap 'rm -rf -- "$stage"' EXIT
     /usr/bin/ditto "$BUILD_APP" "$stage/$APP_NAME"
     /usr/bin/codesign --verify --strict "$stage/$APP_NAME"
+    anticx_macos_check_upgrade_identity "$APP_DEST" "$stage/$APP_NAME"
     previous=$(quota_meter_pids "$APP_DEST")
     if ! replace_anticx_directory "$stage/$APP_NAME" "$APP_DEST" launch_quota_meter stop_quota_meter; then
       if [[ -n "$previous" && -d "$APP_DEST" ]]; then
@@ -134,7 +135,18 @@ if [[ "${SKIP_ANTIGRAVITY}" -eq 0 ]]; then
       cp "$SCRIPT_DIR/agentbridge-kit/current/SKILL.md" "$skill_stage"
       mv -- "$skill_stage" "$coordinator"
     fi
-    INSTALLED_ITEMS+=("Global Skill Sync -> ${HOME}/.agents/skills/agentbridge-coordinator/SKILL.md")
+    mkdir -p "$HOME/.agents/skills/agentbridge-coordinator/scripts"
+    for f in tasks.py takeover.py check_quota_meter.py task-view.html gemini_web.mjs; do
+      cp "$SCRIPT_DIR/agentbridge-kit/current/$f" "$HOME/.agents/skills/agentbridge-coordinator/scripts/$f"
+    done
+    INSTALLED_ITEMS+=("Global Skill Sync -> ${HOME}/.agents/skills/agentbridge-coordinator")
+  fi
+  if [[ -d "${HOME}/.local/share/agentbridge" && -f "${HOME}/.local/share/agentbridge/quota-meter-bridge.mjs" ]]; then
+    cp "$SCRIPT_DIR/quota-meter/macos/AgentBridge/bridge.mjs" "$HOME/.local/share/agentbridge/quota-meter-bridge.mjs"
+    for f in tasks.py takeover.py check_quota_meter.py task-view.html gemini_web.mjs; do
+      cp "$SCRIPT_DIR/agentbridge-kit/current/$f" "$HOME/.local/share/agentbridge/$f"
+    done
+    INSTALLED_ITEMS+=("AgentBridge Runtime Sync -> ${HOME}/.local/share/agentbridge")
   fi
 else
   SKIPPED_ITEMS+=("Antigravity Plugin (--skip-antigravity)")

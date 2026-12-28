@@ -13,6 +13,9 @@ struct QuotaMeter {
             }
             print("MenuBar: \(MenuBarEntry.entries(from: readings).map(\.menuBarText).joined(separator: " · "))")
             print("AutoOrchestration: \(AutoOrchestration.isEnabled() ? "on" : "off")")
+            print("GeminiBackgroundQuota: \(GeminiQuota.readsInBackground ? "on" : "off")")
+            print("GeminiWebOffload: \(GeminiWebOffload.isEnabled() ? "on" : "off")")
+            print("GeminiWebModel: \(GeminiWebOffload.selectedMode().rawValue)")
             let takeovers = TakeoverMonitor.read()
             print("ActiveTakeovers: \(takeovers.filter(\.isActive).count)")
             for item in takeovers {
@@ -25,7 +28,7 @@ struct QuotaMeter {
                 for group in result.groups {
                     if !group.displayName.isEmpty { print("  \(group.displayName)") }
                     for window in group.windows {
-                        print("  \(window.title)  \(window.display)  \(resetLabel(for: window) ?? "")")
+                        print("  \(window.title)  \(window.displayWithSource)  \(resetLabel(for: window) ?? "")")
                     }
                 }
             }
@@ -119,6 +122,11 @@ final class QuotaStore: ObservableObject {
     @Published private(set) var openingGemini = false
     @Published private(set) var autoOrchestration = AutoOrchestration.isEnabled()
     @Published private(set) var autoOrchestrationMessage: String?
+    @Published private(set) var geminiWebOffload = GeminiWebOffload.isEnabled()
+    @Published private(set) var geminiWebMode = GeminiWebOffload.selectedMode()
+    @Published private(set) var geminiWebMessage: String?
+    @Published private(set) var geminiBackgroundQuota = GeminiQuota.readsInBackground
+    @Published private(set) var geminiBackgroundMessage: String?
     @Published private(set) var takeovers: [TakeoverItem] = []
     @Published var menuBarStyle: MenuBarStyle = MenuBarStyle(
         rawValue: UserDefaults.standard.string(forKey: "menuBarStyle") ?? ""
@@ -174,6 +182,25 @@ final class QuotaStore: ObservableObject {
         onUpdate?()
     }
 
+    func expireGeminiWindows(now: Date = .now) {
+        guard var reading = readings[.gemini], let group = reading.groups.first else { return }
+        let windows = group.windows.compactMap { window -> QuotaWindow? in
+            guard !window.geminiCacheExpired(at: now) else { return nil }
+            var result = window
+            result.isCached = !window.isCurrentGemini(at: now)
+            return result
+        }
+        guard windows.map(\.id) != group.windows.map(\.id)
+                || windows.map(\.isCached) != group.windows.map(\.isCached) else { return }
+        reading.groups = windows.isEmpty ? [] : [QuotaGroup(name: "", windows: windows)]
+        if !windows.contains(where: { !$0.isCached }) {
+            reading.message = reading.message ?? "Gemini 读数已到期，等待刷新。"
+            if !geminiBackgroundQuota { reading.action = reading.action ?? .openGemini }
+        }
+        readings[.gemini] = reading
+        onUpdate?()
+    }
+
     private func notifyTakeoverCompletions(_ items: [TakeoverItem]) {
         guard Bundle.main.bundleIdentifier != nil else { return }
         let center = UNUserNotificationCenter.current()
@@ -202,6 +229,11 @@ final class QuotaStore: ObservableObject {
         refreshing = true
         loadingModels = true
         autoOrchestration = AutoOrchestration.isEnabled()
+        geminiWebOffload = GeminiWebOffload.isEnabled()
+        geminiWebMode = GeminiWebOffload.selectedMode()
+        let backgroundQuota = GeminiQuota.readsInBackground
+        if geminiBackgroundQuota != backgroundQuota { readings[.gemini] = nil }
+        geminiBackgroundQuota = backgroundQuota
         pollTakeovers()
         Task {
             let modelsTask = Task { @MainActor in
@@ -303,7 +335,7 @@ final class QuotaStore: ObservableObject {
     }
 
     func openGeminiUsageLimits() {
-        guard !openingGemini, !refreshing else { return }
+        guard !geminiBackgroundQuota, !openingGemini, !refreshing else { return }
         openingGemini = true
         Task {
             let reading = await Task.detached {
@@ -320,6 +352,18 @@ final class QuotaStore: ObservableObject {
         }
     }
 
+    func setGeminiBackgroundQuota(_ enabled: Bool) {
+        guard enabled != geminiBackgroundQuota, !refreshing, !savingCodexModel, !openingGemini else { return }
+        do {
+            try GeminiQuota.setReadsInBackground(enabled)
+            geminiBackgroundMessage = nil
+            refresh()
+        } catch {
+            geminiBackgroundMessage = "未能保存 Gemini 后台刷新设置。"
+        }
+        onUpdate?()
+    }
+
     func setAutoOrchestration(_ enabled: Bool) {
         guard enabled != autoOrchestration else { return }
         do {
@@ -328,6 +372,40 @@ final class QuotaStore: ObservableObject {
             autoOrchestrationMessage = nil
         } catch {
             autoOrchestrationMessage = "未能保存自动编排开关。"
+        }
+        onUpdate?()
+    }
+
+    func setGeminiWebOffload(_ enabled: Bool) {
+        guard enabled != geminiWebOffload else { return }
+        do {
+            try GeminiWebOffload.setEnabled(enabled)
+            geminiWebOffload = enabled
+            geminiWebMessage = nil
+        } catch {
+            geminiWebMessage = "未能保存 Gemini 网页卸载开关。"
+        }
+        onUpdate?()
+    }
+
+    func setGeminiWebMode(_ mode: GeminiWebMode) {
+        guard mode != geminiWebMode else { return }
+        do {
+            try GeminiWebOffload.setSelectedMode(mode)
+            geminiWebMode = mode
+            geminiWebMessage = nil
+        } catch {
+            geminiWebMessage = "未能保存 Gemini 网页模式。"
+        }
+        onUpdate?()
+    }
+
+    func openGeminiWebLogin() {
+        do {
+            try GeminiWebOffload.openLoginWindow()
+            geminiWebMessage = "已打开专用登录窗口，完成后关闭该窗口即可后台运行。"
+        } catch {
+            geminiWebMessage = error.localizedDescription
         }
         onUpdate?()
     }
@@ -421,12 +499,16 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func refresh() { store.refresh() }
 
-    @objc private func pollTakeovers() { store.pollTakeovers() }
+    @objc private func pollTakeovers() {
+        store.pollTakeovers()
+        store.expireGeminiWindows()
+    }
 
     @objc private func togglePopover() {
         if panel.isVisible {
             panel.orderOut(nil)
         } else {
+            store.expireGeminiWindows()
             if store.readings[.gemini]?.action == .allowAccessibility, AXIsProcessTrusted() {
                 store.refresh()
             }
@@ -472,7 +554,7 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 private enum MenuBarRenderer {
     private static let warningThreshold = 20.0
     private static let weeklyAlertThreshold = 15.0
-    private static let criticalThreshold = 10.0
+    private static let criticalThreshold = 15.0
 
     static func apply(
         to button: NSStatusBarButton,
@@ -769,6 +851,7 @@ private struct QuotaPopover: View {
                 if let message = store.autoOrchestrationMessage {
                     Text(message).font(.caption).foregroundStyle(.secondary)
                 }
+                geminiWebSettings.padding(.top, 5)
                 HStack(spacing: 8) {
                     Text("顶栏样式")
                         .font(.caption)
@@ -818,6 +901,56 @@ private struct QuotaPopover: View {
         }
         .frame(width: 318)
         .fixedSize(horizontal: true, vertical: true)
+    }
+
+    private var geminiWebStatus: String {
+        var features: [String] = []
+        if store.geminiBackgroundQuota { features.append("G 后台刷新已开启") }
+        if store.geminiWebOffload {
+            features.append(store.autoOrchestration ? "网页卸载已开启" : "网页卸载等待自动编排")
+        }
+        return features.isEmpty ? "网页功能已关闭" : features.joined(separator: " · ")
+    }
+
+    private var geminiWebSettings: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Gemini 网页").font(.subheadline.weight(.semibold))
+                    Text(geminiWebStatus).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("登录", action: store.openGeminiWebLogin)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("在专用 Chrome 窗口登录 Gemini，登录后关闭该窗口")
+                Menu("设置") {
+                    Toggle("后台刷新 G", isOn: Binding(
+                        get: { store.geminiBackgroundQuota }, set: store.setGeminiBackgroundQuota
+                    ))
+                    .disabled(store.refreshing || store.savingCodexModel || store.openingGemini)
+                    Toggle("Gemini 网页卸载", isOn: Binding(
+                        get: { store.geminiWebOffload }, set: store.setGeminiWebOffload
+                    ))
+                    if store.geminiWebOffload {
+                        Picker("网页模式", selection: Binding(
+                            get: { store.geminiWebMode }, set: store.setGeminiWebMode
+                        )) {
+                            ForEach(GeminiWebMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .controlSize(.small)
+                .fixedSize()
+                .accessibilityLabel("Gemini 网页设置")
+            }
+            if let message = store.geminiBackgroundMessage ?? store.geminiWebMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var takeoverSection: some View {
@@ -899,6 +1032,12 @@ private struct QuotaPopover: View {
                 Text(provider.rawValue).font(.subheadline.weight(.semibold))
                 Spacer()
                 if reading?.groups.isEmpty != false { Text("—").foregroundStyle(.secondary) }
+                if provider == .gemini,
+                   let updated = reading?.groups.flatMap(\.windows).filter({ !$0.isCached }).compactMap(\.sourceUpdatedAt).first {
+                    let label = store.geminiBackgroundQuota ? "网页更新于" : "数据更新于"
+                    Text("\(label) \(updated.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             ForEach(reading?.groups ?? []) { group in
                 if !group.displayName.isEmpty {
@@ -913,10 +1052,11 @@ private struct QuotaPopover: View {
                             }
                         }
                         Spacer()
-                        Text(window.display)
+                        Text(window.displayWithSource)
                             .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(window.remaining.map { $0 <= 10 } == true ? Color.orange : Color.primary)
-                            .accessibilityLabel("剩余 \(window.display)")
+                            .foregroundStyle(window.isCached ? Color.secondary :
+                                             window.remaining.map { $0 <= 15 } == true ? Color.orange : Color.primary)
+                            .accessibilityLabel("剩余 \(window.displayWithSource)")
                     }
                 }
             }
@@ -1038,6 +1178,8 @@ private struct QuotaPopover: View {
             } else if let url = URL(string: "https://gemini.google.com/usage") {
                 Link("查看 Gemini 网页额度", destination: url)
             }
+        case .geminiWebLogin:
+            Button("登录 Gemini 网页", action: store.openGeminiWebLogin)
         case .copyAntigravityLogin:
             Button(store.copiedLogin ? "已复制登录命令" : "复制登录命令", action: store.copyLoginCommand)
         case .antigravityDocs:

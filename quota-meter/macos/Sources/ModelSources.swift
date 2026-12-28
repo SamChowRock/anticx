@@ -169,6 +169,215 @@ enum AutoOrchestration {
         let file = url ?? preference
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data((enabled ? "on\n" : "off\n").utf8).write(to: file, options: .atomic)
+        if !enabled && url == nil && !GeminiQuota.readsInBackground {
+            GeminiWebOffload.stopWarmHeadless()
+        }
+    }
+}
+
+enum GeminiWebMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case helium = "helium"
+    case neon = "neon"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "自动"
+        case .helium: "Helium (快速)"
+        case .neon: "Neon (深度)"
+        }
+    }
+}
+
+enum GeminiWebOffload {
+    static var preference: URL {
+        AutoOrchestration.preferencesDirectory.appendingPathComponent("gemini-web-offload")
+    }
+
+    static var modelPreference: URL {
+        AutoOrchestration.preferencesDirectory.appendingPathComponent("gemini-web-model")
+    }
+
+    static var endpointURL: URL {
+        AutoOrchestration.preferencesDirectory.appendingPathComponent("gemini-web-endpoint.json")
+    }
+
+    static var profileDirectory: URL {
+        if let override = ProcessInfo.processInfo.environment["ANTICX_GEMINI_WEB_PROFILE_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        return AutoOrchestration.preferencesDirectory.appendingPathComponent("gemini-web-profile", isDirectory: true)
+    }
+
+    static func isEnabled(at url: URL? = nil) -> Bool {
+        AutoOrchestration.isEnabled(at: url ?? preference)
+    }
+
+    static func setEnabled(_ enabled: Bool, at url: URL? = nil) throws {
+        try AutoOrchestration.setEnabled(enabled, at: url ?? preference)
+        if !enabled && url == nil && !GeminiQuota.readsInBackground {
+            stopWarmHeadless()
+        }
+    }
+
+    static func selectedMode(at url: URL? = nil) -> GeminiWebMode {
+        let file = url ?? modelPreference
+        guard let raw = try? String(contentsOf: file, encoding: .utf8) else { return .auto }
+        return GeminiWebMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? .auto
+    }
+
+    static func setSelectedMode(_ mode: GeminiWebMode, at url: URL? = nil) throws {
+        let file = url ?? modelPreference
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("\(mode.rawValue)\n".utf8).write(to: file, options: .atomic)
+    }
+
+    private struct EndpointRecord: Codable {
+        var cdpUrl: String?
+        var port: Int?
+        var pid: Int?
+        var headful: Bool?
+        var profileDir: String?
+        var startedAt: String?
+        var lastActiveAt: Int64?
+        var activeRequests: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case port, pid, headful
+            case cdpUrl = "cdp_url"
+            case profileDir = "profile_dir"
+            case startedAt = "started_at"
+            case lastActiveAt = "last_active_at"
+            case activeRequests = "active_requests"
+        }
+    }
+
+    private static func readEndpoint() -> EndpointRecord? {
+        guard let data = try? Data(contentsOf: endpointURL) else { return nil }
+        return try? JSONDecoder().decode(EndpointRecord.self, from: data)
+    }
+
+    private static func isPidAlive(_ pid: Int) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid_t(pid), 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    static func stopWarmHeadless() {
+        guard let ep = readEndpoint(), ep.headful == false else { return }
+        if let pid = ep.pid, isPidAlive(pid) {
+            _ = kill(pid_t(pid), SIGTERM)
+            for _ in 0..<20 {
+                if !isPidAlive(pid) { break }
+                usleep(60_000)
+            }
+        }
+        try? FileManager.default.removeItem(at: endpointURL)
+    }
+
+    private static func allocateLoopbackPort() -> Int? {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { return nil }
+        var outAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &outAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard named == 0 else { return nil }
+        return Int(UInt16(bigEndian: outAddr.sin_port))
+    }
+
+    static func findBrowserPath() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        let candidates = [
+            env["ANTICX_GEMINI_WEB_BROWSER"],
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/opt/homebrew/bin/chromium",
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    static func openLoginWindow() throws {
+        guard let browser = findBrowserPath() else {
+            throw NSError(domain: "GeminiWebOffload", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "未找到 Chrome / Chromium 浏览器。"
+            ])
+        }
+        let dir = profileDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // Release SingletonLock from any warm headless daemon before opening a visible window.
+        stopWarmHeadless()
+
+        // If a headful login Chrome process is already alive, ask it to open a new window over SingletonSocket.
+        if let existing = readEndpoint(), existing.headful == true, let pid = existing.pid, isPidAlive(pid) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: browser)
+            proc.arguments = [
+                "--user-data-dir=\(dir.path)",
+                "--new-window",
+                "https://gemini.google.com/app",
+            ]
+            try proc.run()
+            return
+        }
+
+        let port = allocateLoopbackPort() ?? 0
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: browser)
+        var args = [
+            "--remote-debugging-port=\(port)",
+            "--remote-debugging-address=127.0.0.1",
+            "--user-data-dir=\(dir.path)",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--new-window",
+            "https://gemini.google.com/app",
+        ]
+        if port == 0 {
+            args[0] = "--remote-debugging-port=0"
+        }
+        proc.arguments = args
+        try proc.run()
+
+        if port > 0 {
+            let formatter = ISO8601DateFormatter()
+            let record = EndpointRecord(
+                cdpUrl: "http://127.0.0.1:\(port)",
+                port: port,
+                pid: Int(proc.processIdentifier),
+                headful: true,
+                profileDir: dir.path,
+                startedAt: formatter.string(from: Date()),
+                lastActiveAt: Int64(Date().timeIntervalSince1970 * 1000),
+                activeRequests: 0
+            )
+            if let encoded = try? JSONEncoder().encode(record) {
+                try? encoded.write(to: endpointURL, options: .atomic)
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 ---
 name: agentbridge-coordinator
-description: Follow a managed task in a native observer subagent, show progress in the main chat and list, follow up, cancel or replay AntiCX tasks. Coordinate nontrivial project tasks from the active host coding agent (Codex or Antigravity) using models and quotas managed by AI Quota Meter, delegating read-only analysis or browser acceptance as needed, and handing off between Codex and Antigravity when eligible quota reaches 10 percent.
+description: Follow a managed task in a native observer subagent, show progress in the main chat and list, follow up, cancel or replay AntiCX tasks. Coordinate project tasks from the active host coding agent (Codex or Antigravity) using models and quotas managed by AI Quota Meter (AI 额度 / 自动编排): check quota and orchestration status, offload read-only design, blind review (prepare_review_pack), complex debugging or docs to gemini-web (Gemini 网页卸载) when enabled, delegate read-only analysis or browser acceptance, manage .anticx checkpoints, and hand off between Codex and Antigravity when eligible quota reaches 15 percent (低额度接力 / 盲审 / 谁在做 / 看进度 / 追问).
 ---
 
 # Codex 与 Antigravity 协作开发
@@ -14,6 +14,7 @@ description: Follow a managed task in a native observer subagent, show progress 
 - 开关文件位于系统用户数据目录下的 `AI Quota Meter/auto-orchestration`（macOS 为 `~/Library/Application Support/AI Quota Meter/auto-orchestration`，Windows 为 `%LOCALAPPDATA%\AI Quota Meter\auto-orchestration`），也可在 `QuotaMeter --check` 输出中查看 `AutoOrchestration: on|off`。
 - **仅当内容为 `on`（或 `true` / `1`）时**，才启用本技能的自动编排流程。
 - **开关为 `off`、文件不存在或为空时（默认关闭）**：**立即停止执行本技能，直接无视其他 Agent**——不要查询其他 Agent 的额度，不要调用 `tasks.py`、AgentBridge MCP（`anticx_*`、`ask_agy`、`ask_codex`、`dispatch_*`、`check_quota`、`get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack`）、`takeover.py`、`Start-Antigravity.ps1` 或其他 Agent 的无头 CLI，所有任务仅在当前主 Agent 内独立完成。
+- **Gemini 网页卸载独立开关（`AI Quota Meter/gemini-web-offload`）**：默认关闭（`off`），仅在「自动编排」和「Gemini 网页卸载」**同时为 `on`** 时才允许调用 `target="gemini-web"`（无头操作 `gemini.google.com`，消耗 Gemini 网页独立额度 `G`，实时流式回传进度与回复到主对话）。若首次未登录或会话过期，提示用户在「AI 额度」点击「登录」按钮完成登录并关闭窗口后继续。
 
 ## 派发前先核对接收方和数据范围
 
@@ -36,8 +37,8 @@ description: Follow a managed task in a native observer subagent, show progress 
 
 只将具备本地仓库读写与命令执行能力的 **Codex** 和 **Antigravity** 作为主 Agent（Gemini 仅作为按需调用的只读需求分析与复核角色，不作为主 Agent）：
 
-- **当前为 Codex**：Codex 是任务入口与主写入方。需求有歧义或需方案复核时调用 Gemini（只读）；需要页面交互验收时按条件调用 Antigravity 或本地测试；Codex 适用额度 ≤ 10% 时将写入权交接给 Antigravity。
-- **当前为 Antigravity**：Antigravity 是任务入口与主写入方。需求梳理、代码实现、测试和浏览器交互验收优先直接在当前 Antigravity 会话内完成，不反向套娃自调用 `agy`。需要独立交叉审查时可只读调用 Codex（或「AI 额度」中指定的不同 Gemini 模型）；当前模型组适用额度 ≤ 10% 时将写入权交接给 Codex。
+- **当前为 Codex**：Codex 是任务入口与主写入方。需求有歧义或需方案复核时调用 Gemini（只读）；需要页面交互验收时按条件调用 Antigravity 或本地测试；Codex 适用额度 ≤ 15% 时将写入权交接给 Antigravity。
+- **当前为 Antigravity**：Antigravity 是任务入口与主写入方。需求梳理、代码实现、测试和浏览器交互验收优先直接在当前 Antigravity 会话内完成，不反向套娃自调用 `agy`。需要独立交叉审查时可只读调用 Codex（或「AI 额度」中指定的不同 Gemini 模型）；当前模型组适用额度 ≤ 15% 时将写入权交接给 Codex。
 
 小改动直接由当前主 Agent 完成。同一任务、同一 worktree 同一时间始终只保留一个写入方。遵循项目规则、用户指定的范围与既有提交权限。
 
@@ -68,7 +69,7 @@ description: Follow a managed task in a native observer subagent, show progress 
 | 取消执行 | `anticx_cancel(id)` | `cancel ID --json` |
 | 回放任务 | `anticx_tasks(action="replay", id=ID)` | `replay ID --json` |
 
-- 使用可用的 `anticx_*` 工具并指定 `worktree`，否则在工作区执行 `python3 <已定位的工具目录>/tasks.py` 加上表中参数。用标准输入传入 `-` 所指的已授权文本。HOST 取 `codex` 或 `agy`，TARGET 取另一端或 `gemini`。Gemini 未设置默认模型时按下方规则显式选型。优先使用这套托管入口，既有外部 `dispatch_*` 任务沿用原服务查询，不能假定其编号可在本地管理。
+- 使用可用的 `anticx_*` 工具并指定 `worktree`，否则在工作区执行 `python3 <已定位的工具目录>/tasks.py` 加上表中参数。用标准输入传入 `-` 所指的已授权文本。HOST 取 `codex` 或 `agy`，TARGET 取另一端、`gemini`（消耗 Antigravity Gemini 组额度）或 `gemini-web`（消耗 Gemini 网页独立额度 `G`，需同时开启「Gemini 网页卸载」开关）。Gemini 未设置默认模型时按下方规则显式选型。优先使用这套托管入口，既有外部 `dispatch_*` 任务沿用原服务查询，不能假定其编号可在本地管理。
 - 追问开启关联的只读任务，仅限有回复的已完成任务。**先核对向原接收方发送上轮问题摘要、最多 6000 字回复及新问题的授权**。它不会恢复写入会话或重新读取仓库。只读任务从空目录启动，不能将其视为强隔离边界。权限或数据范围无法满足时不外发。工具超时或返回不明先查询记录，避免重复派发。
 
 ## 动态定位工具与配置（不写死安装路径）
@@ -102,15 +103,17 @@ description: Follow a managed task in a native observer subagent, show progress 
 
 ## 检查额度并决定写入方
 
-较大任务开始时、上一阶段完成后进入下一段长工作前，以及收到限额提示时，检查**当前主 Agent** 的剩余额度：
+自动编排已开启时，**新会话首轮处理项目任务前**、上一阶段完成后进入下一段工作前，以及收到限额提示时，检查**当前主 Agent** 的剩余额度：
 
 - **Codex 为主 Agent**：优先用 MCP `agentbridge.check_quota`（`agent: codex`）或已定位的 `QuotaMeter --check` 读取 5 小时与每周窗口的真实剩余百分比，取最紧张的窗口；无法读数时以客户端限额提示或用户给出的额度为准。
 - **Antigravity 为主 Agent**：用 `agy usage --json`（或 MCP `agentbridge.check_quota` `agent: agy` / `QuotaMeter --check`）读取当前所用模型组的剩余百分比或次数；无法读数时以客户端提示或用户给出的额度为准。
 - 未知额度不视为 0% 或 100%。同一轮出现相同配额错误即停止重复调用。默认只使用账号订阅内当期基础额度，付费 API 与超额积分（AI Credits）须经用户单独授权。
 
-决策规则：
-- **当前主 Agent 适用窗口剩余 > 10%**（且无低额度警告）：继续由当前主 Agent 写入，按需执行下方的只读协作与页面验收。
-- **当前主 Agent 任一适用窗口剩余 ≤ 10%**，且另一端主 Agent（Codex ↔ Antigravity）有可用额度、接力所需的项目访问已获授权：在下一阶段或大范围改动开始前保存进度并移交写入权。
+决策规则（三层路由，不仅限于 `≤ 15%`）：
+- **日常主动卸载（不看 15%）**：当「自动编排」与「Gemini 网页卸载」均开启且 Gemini 网页独立额度（`G`）充裕时，在核对用户授权范围后，优先把**方案设计/需求拆解、独立盲审（`prepare_review_pack`）、连续 2 轮测试未通过的复杂报错根因分析、文档撰写与外部资料对比**等纯思考只读任务派给 `gemini-web`（无头执行并将流式输出回传主对话），为主 Agent 节省编程额度。
+- **显式交接 / 专长切换（> 15% 也触发）**：用户明确要求移交另一端继续修改，或 Codex 主控遇到需要真实浏览器交互验收的阶段时，可直接保存进度并移交写入权。
+- **当前主 Agent 适用窗口剩余 > 15%**（且无上述显式交接或低额度警告）：继续由当前主 Agent 写入，按需执行只读协作与页面验收。
+- **当前主 Agent 任一适用窗口剩余 ≤ 15%，或运行中突发 429 / 限额**：且另一端主 Agent（Codex ↔ Antigravity）有可用额度、接力所需的项目访问已获授权时，立即保存进度并移交写入权（可配合 `takeover.py detect-quota --handoff` 检测日志限额，并在启动接力时使用 `--cascade-on-quota` 防止对端中途限额）。
 - **两端均临界或另一端不可用**：先更新 `.anticx/checkpoint.json` 与 `.anticx/handoff.md`，在当前剩余额度内完成可验证收尾工作，留待额度刷新后续跑。
 
 ## 只读协作与浏览器验收
@@ -125,7 +128,7 @@ description: Follow a managed task in a native observer subagent, show progress 
   - **Codex 为主 Agent**：仅在已验证 `agy` CLI 能同时锁定主进程与浏览器子代理为所选模型时，才委托 Antigravity CLI 执行浏览器验收；否则由 Codex 可用的浏览器工具或仓库已有端到端测试执行，并可按需将收集到的证据交给所选 Gemini 模型复核。
   - 预览不可访问、浏览器授权未完成或额度不足时，运行仓库已有自动化测试并如实标注实际验证方；只有真正执行了浏览器交互并拿到观察证据，才记为浏览器已验收。
 
-## 剩余 10% 或更少时的双向接力（自动打包 + Delta 续跑）
+## 剩余 15% 或更少时的双向接力（自动打包 + Delta 续跑）
 
 1. **停写并记录关键状态**：结束当前阶段代码修改，更新 `.anticx/checkpoint.json`（`update_checkpoint`）与 `.anticx/handoff.md`（亦兼容自定义路径 `path/to/handoff.md`），写清验收条件、复现命令和未决事项（可将最近一次失败测试输出存入 `.anticx/last-test.log` 或通过 `--test-output` 传入）。即使因突发限额未能手写 `handoff.md`，`takeover.py` 也会自动采集 Git 实时快照并按预算截取本地原生会话日志合成兜底交接包 `.anticx/context-pack.md`。
 2. **复杂问题先只读梳理（按需）**：若跨模块行为未理清或复杂根因存疑，在进入代码写入前，可先用仍有额度的只读模型梳理调用链、根因证据、建议修改边界和验证步骤并写入交接记录。

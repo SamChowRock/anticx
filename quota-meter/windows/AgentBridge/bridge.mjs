@@ -87,14 +87,23 @@ function resolvePreferencesDir() {
 const preferencesDir = resolvePreferencesDir();
 const geminiPreference = process.argv[3] ? resolve(process.argv[3]) : join(preferencesDir, "gemini-model");
 const togglePreference = join(preferencesDir, "auto-orchestration");
+const geminiWebTogglePreference = join(preferencesDir, "gemini-web-offload");
 
-function isAutoOrchestrationEnabled() {
+function isToggleEnabled(filePath) {
   try {
-    const value = readFileSync(togglePreference, "utf8").trim().toLowerCase();
+    const value = readFileSync(filePath, "utf8").trim().toLowerCase();
     return value === "on" || value === "true" || value === "1";
   } catch {
     return false;
   }
+}
+
+function isAutoOrchestrationEnabled() {
+  return isToggleEnabled(togglePreference);
+}
+
+function isGeminiWebOffloadEnabled() {
+  return isAutoOrchestrationEnabled() && isToggleEnabled(geminiWebTogglePreference);
 }
 
 function gitOutput(cwd, args, timeout = 8000) {
@@ -1139,9 +1148,9 @@ const taskTools = [
     { action: { type: "string", enum: ["list", "status", "live", "observe", "watch", "replay"] }, id: taskId,
       cursor: { type: "string", pattern: "^[a-f0-9]{32}:[0-9]{1,19}$", description: "Previous observe cursor for this task only" },
       view: { type: "string", description: "Reserved for inline view refresh. Omit in chat." } }, ["action"]),
-  taskTool("anticx_ask", "Start a text-only review in a separate directory. Confirm authorized recipient and scope before sending. Report the ID, poll anticx_tasks and relay the result in chat.",
-    { host: { type: "string", enum: ["codex", "agy"] }, target: { type: "string", enum: ["codex", "agy", "gemini"] },
-      model: { type: "string" }, question }, ["host", "target", "question"]),
+  taskTool("anticx_ask", "Start a text-only review in a separate directory (or via headless gemini-web when Gemini Web Offload is enabled). Confirm authorized recipient and scope before sending. Report the ID, poll anticx_tasks and relay the result in chat.",
+    { host: { type: "string", enum: ["codex", "agy"] }, target: { type: "string", enum: ["codex", "agy", "gemini", "gemini-web"] },
+      model: { type: "string", description: "Optional model ID (for gemini-web: auto, helium, or neon)" }, question }, ["host", "target", "question"]),
   taskTool("anticx_followup", "Ask the same recipient a follow-up on a completed task. Sends previous question summary and up to 6000 characters of the answer. Check authorization first.",
     { id: taskId, question }, ["id", "question"]),
   taskTool("anticx_cancel", "Cancel a specific managed task at the user's request. Confirm cancelled state before reporting. Existing edits are preserved.",
@@ -1221,8 +1230,10 @@ function callTaskTool(name, args, reply, progressToken) {
       worktree = scope.root;
     }
     if (ask) {
-      if (!["codex", "agy"].includes(args.host) || !["codex", "agy", "gemini"].includes(args.target))
+      if (!["codex", "agy"].includes(args.host) || !["codex", "agy", "gemini", "gemini-web"].includes(args.target))
         throw new Error("Invalid host or recipient");
+      if (args.target === "gemini-web" && !isGeminiWebOffloadEnabled())
+        throw new Error("AI 额度中的「Gemini 网页卸载」开关未开启。");
       argv.push("ask", args.target, "-", "--host", args.host);
       if (args.model !== undefined) {
         if (typeof args.model !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(args.model))

@@ -15,17 +15,15 @@ struct GeminiQuotaCache {
         let reset: Date?
         let resetText: String?
         let capturedAt: Date
+        let sourceUpdatedAt: Date?
 
         var window: QuotaWindow {
-            QuotaWindow(title: title, kind: kind, remaining: remaining, reset: reset, resetText: resetText)
+            QuotaWindow(title: title, kind: kind, remaining: remaining, reset: reset, resetText: resetText,
+                        sourceUpdatedAt: sourceUpdatedAt)
         }
 
         func isUsable(at now: Date) -> Bool {
-            // Limit the lifetime when the page omits a recognizable reset.
-            let maximumAge: TimeInterval = kind == .weekly ? 7 * 24 * 3600 : 5 * 3600
-            return (0...100).contains(remaining) && capturedAt <= now
-                && now < capturedAt.addingTimeInterval(maximumAge)
-                && reset.map { now < $0 } != false
+            (0...100).contains(remaining) && capturedAt <= now && !window.geminiCacheExpired(at: now, legacyCapture: capturedAt)
         }
     }
 
@@ -34,31 +32,40 @@ struct GeminiQuotaCache {
         defer { Self.lock.unlock() }
 
         let stored = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
-        let fresh = reading.groups.flatMap(\.windows).compactMap { window -> Entry? in
-            guard let remaining = window.remaining else { return nil }
+        let reported = reading.groups.flatMap(\.windows)
+        let usable = stored.filter { $0.isUsable(at: now) }
+        let incoming = reported.compactMap { window -> Entry? in
+            guard let remaining = window.remaining, let updatedAt = window.sourceUpdatedAt, updatedAt <= now else { return nil }
             let entry = Entry(kind: window.kind, title: window.title, remaining: remaining,
-                              reset: window.reset, resetText: window.resetText, capturedAt: now)
+                              reset: window.reset, resetText: window.resetText, capturedAt: now, sourceUpdatedAt: updatedAt)
             return entry.isUsable(at: now) ? entry : nil
         }
-        let cached = stored.filter { entry in
-            entry.isUsable(at: now) && !fresh.contains { $0.kind == entry.kind }
+        let accepted = incoming.filter { candidate in
+            let candidateTime = candidate.sourceUpdatedAt ?? candidate.capturedAt
+            return candidate.window.isCurrentGemini(at: now) || !usable.contains { saved in
+                saved.kind == candidate.kind && saved.sourceUpdatedAt.map { $0 > candidateTime } == true
+            }
         }
-        let entries = (fresh + cached).sorted { $0.kind < $1.kind }
-        if !fresh.isEmpty || cached.count != stored.count {
-            // Preserve each window's original timestamp when another window refreshes.
+        let cached = usable.filter { saved in !accepted.contains { saved.kind == $0.kind } }
+        let entries = (accepted + cached).sorted { $0.kind < $1.kind }
+        if !accepted.isEmpty || usable.count != stored.count {
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                      withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(entries) { try? data.write(to: url, options: .atomic) }
         }
-        guard !entries.isEmpty else {
-            return reading.groups.isEmpty ? reading : Reading(message: "Gemini 页面上的读数已过重置时间，请刷新。",
-                                                               action: .openGemini)
-        }
         var result = reading
-        result.groups = [QuotaGroup(name: "", windows: entries.map(\.window))]
-        if !cached.isEmpty {
-            let hint = "部分或全部为上次读取的额度。"
-            result.message = [reading.message, hint].compactMap { $0 }.joined(separator: " ")
+        let windows = entries.map { entry in
+            var window = entry.window
+            window.isCached = !window.isCurrentGemini(at: now) || cached.contains { $0.kind == entry.kind }
+            return window
+        }
+        result.groups = windows.isEmpty ? [] : [QuotaGroup(name: "", windows: windows)]
+        if !reported.isEmpty && !windows.contains(where: { !$0.isCached }) {
+            result.message = reported.contains { $0.sourceUpdatedAt != nil }
+                ? "Gemini 尚未提供新的用量读数。"
+                : "Gemini 页面未显示可识别的更新时间。"
+            result.action = .openGemini
+        } else if windows.contains(where: \.isCached) {
             result.action = reading.action ?? .openGemini
         }
         return result

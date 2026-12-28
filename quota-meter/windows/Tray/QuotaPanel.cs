@@ -24,7 +24,7 @@ internal sealed class QuotaPanel : Form
 
     private readonly TableLayoutPanel root = Stack();
     private readonly TableLayoutPanel header = Pair();
-    private readonly TableLayoutPanel orchestration = Pair();
+    private readonly TableLayoutPanel orchestration = Stack();
     private readonly TableLayoutPanel footer = Pair();
     private readonly Label headerTitle = Label("AI 额度", bold: true, large: true);
     private readonly Label orchestrationTitle = Label("自动编排", bold: true);
@@ -36,6 +36,29 @@ internal sealed class QuotaPanel : Form
         Text = "启用", AutoSize = true, ForeColor = Primary, Margin = new Padding(8, 4, 0, 0),
         Anchor = AnchorStyles.Right, AccessibleName = "自动编排"
     };
+    private sealed record GeminiWebModeItem(string Id, string Title)
+    {
+        public override string ToString() => Title;
+    }
+
+    private static readonly GeminiWebModeItem[] GeminiWebModes =
+    [
+        new("auto", "自动"),
+        new("helium", "Helium (快速)"),
+        new("neon", "Neon (深度)")
+    ];
+
+    private readonly Label geminiWebTitle = Label("Gemini 网页卸载", bold: true);
+    private readonly Label geminiWebHint = Label("已关闭：不调用 Gemini 网页独立额度", muted: true);
+    private readonly Button geminiWebLogin = Button("登录");
+    private readonly CheckBox geminiWebToggle = new()
+    {
+        Text = "启用", AutoSize = true, ForeColor = Primary, Margin = new Padding(6, 4, 0, 0),
+        Anchor = AnchorStyles.Right, AccessibleName = "Gemini 网页卸载"
+    };
+    private readonly TableLayoutPanel geminiWebModeRow = Pair();
+    private readonly Label geminiWebModeLabel = Label("网页模式", muted: true);
+    private readonly ComboBox geminiWebModeCombo = Combo("网页模式");
     private readonly Button refresh = Button("刷新");
     private readonly Button closeButton = Button("退出");
     private readonly TableLayoutPanel details = Stack();
@@ -45,6 +68,9 @@ internal sealed class QuotaPanel : Form
     public event Action? RefreshRequested;
     public event Action<Provider, ModelOption?, Effort?>? ModelRequested;
     public event Action<bool>? AutoOrchestrationChanged;
+    public event Action<bool>? GeminiWebOffloadChanged;
+    public event Action<string>? GeminiWebModelChanged;
+    public event Action? GeminiWebLoginRequested;
     public event Action? ClearTakeoversRequested;
     public event Action? ImportRequested;
     public event Action? ExitRequested;
@@ -86,15 +112,51 @@ internal sealed class QuotaPanel : Form
 
         orchestration.BackColor = Canvas;
         orchestration.Padding = new Padding(14, 8, 14, 8);
+        var autoRow = Pair();
         var orchestrationText = Stack();
         Add(orchestrationText, orchestrationTitle);
         Add(orchestrationText, orchestrationHint);
-        orchestration.Controls.Add(orchestrationText, 0, 0);
+        autoRow.Controls.Add(orchestrationText, 0, 0);
         orchestrationToggle.CheckedChanged += (_, _) =>
         {
             if (!syncingToggle) AutoOrchestrationChanged?.Invoke(orchestrationToggle.Checked);
         };
-        orchestration.Controls.Add(orchestrationToggle, 1, 0);
+        autoRow.Controls.Add(orchestrationToggle, 1, 0);
+        Add(orchestration, autoRow);
+
+        var geminiRow = Pair();
+        geminiRow.Margin = new Padding(0, 6, 0, 0);
+        var geminiText = Stack();
+        Add(geminiText, geminiWebTitle);
+        Add(geminiText, geminiWebHint);
+        geminiRow.Controls.Add(geminiText, 0, 0);
+        var geminiActions = new FlowLayoutPanel
+        {
+            AutoSize = true, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
+            Anchor = AnchorStyles.Right, Margin = Padding.Empty, Padding = Padding.Empty
+        };
+        geminiWebLogin.Click += (_, _) => GeminiWebLoginRequested?.Invoke();
+        geminiWebToggle.CheckedChanged += (_, _) =>
+        {
+            if (!syncingToggle) GeminiWebOffloadChanged?.Invoke(geminiWebToggle.Checked);
+        };
+        geminiActions.Controls.Add(geminiWebLogin);
+        geminiActions.Controls.Add(geminiWebToggle);
+        geminiRow.Controls.Add(geminiActions, 1, 0);
+        Add(orchestration, geminiRow);
+
+        geminiWebModeRow.Margin = new Padding(0, 3, 0, 0);
+        geminiWebModeCombo.Items.AddRange(GeminiWebModes);
+        geminiWebModeCombo.SelectedIndex = 0;
+        geminiWebModeCombo.SelectionChangeCommitted += (_, _) =>
+        {
+            if (!syncingToggle && geminiWebModeCombo.SelectedItem is GeminiWebModeItem selected)
+                GeminiWebModelChanged?.Invoke(selected.Id);
+        };
+        geminiWebModeRow.Controls.Add(geminiWebModeLabel, 0, 0);
+        geminiWebModeRow.Controls.Add(geminiWebModeCombo, 1, 0);
+        geminiWebModeRow.Visible = false;
+        Add(orchestration, geminiWebModeRow);
         root.Controls.Add(orchestration, 0, 1);
 
         details.Dock = DockStyle.Top;
@@ -138,9 +200,15 @@ internal sealed class QuotaPanel : Form
         orchestrationTitle.ForeColor = Primary;
         orchestrationHint.ForeColor = Muted;
         orchestrationToggle.ForeColor = Primary;
+        geminiWebTitle.ForeColor = Primary;
+        geminiWebHint.ForeColor = Muted;
+        geminiWebToggle.ForeColor = Primary;
+        geminiWebModeLabel.ForeColor = Muted;
+        geminiWebModeCombo.BackColor = Canvas;
+        geminiWebModeCombo.ForeColor = Primary;
         footer.BackColor = Surface;
         checkedLabel.ForeColor = Muted;
-        foreach (var btn in new[] { refresh, closeButton })
+        foreach (var btn in new[] { refresh, closeButton, geminiWebLogin })
         {
             btn.ForeColor = Primary;
             btn.BackColor = Canvas;
@@ -169,23 +237,32 @@ internal sealed class QuotaPanel : Form
         anchor = workArea;
         var width = Math.Min(Scale(352), workArea.Width - Scale(12));
         var contentHeight = details.GetPreferredSize(new Size(width - 2, 0)).Height;
-        var height = Math.Min(contentHeight + Scale(154), workArea.Height - Scale(18));
+        var height = Math.Min(contentHeight + Scale(204), workArea.Height - Scale(18));
         Bounds = new Rectangle(workArea.Right - width - Scale(6), workArea.Bottom - height - Scale(6), width, height);
     }
 
     public void Render(IReadOnlyDictionary<Provider, PanelEntry> state, bool busy, DateTimeOffset? checkedAt,
         bool autoOrchestration, string? orchestrationStatus = null, IReadOnlyList<TakeoverItem>? takeovers = null,
-        bool? modelBusy = null)
+        bool? modelBusy = null, bool geminiWebOffload = false, string? geminiWebStatus = null,
+        string geminiWebModel = "auto")
     {
         var scroll = -viewport.AutoScrollPosition.Y;
         var modelsDisabled = modelBusy ?? busy;
         ApplyChromeTheme();
         syncingToggle = true;
         orchestrationToggle.Checked = autoOrchestration;
+        geminiWebToggle.Checked = geminiWebOffload;
+        geminiWebModeRow.Visible = geminiWebOffload;
+        geminiWebModeCombo.SelectedItem = GeminiWebModes.FirstOrDefault(m => m.Id == geminiWebModel) ?? GeminiWebModes[0];
         syncingToggle = false;
         orchestrationHint.Text = orchestrationStatus ?? (autoOrchestration
             ? "已开启：允许跨 Agent 协作与接力"
             : "已关闭：仅用当前 Agent，忽略其他");
+        geminiWebHint.Text = geminiWebStatus ?? (geminiWebOffload
+            ? (autoOrchestration
+                ? "已开启：只读思考与盲审可走无头网页"
+                : "已开启（需同时打开上方「自动编排」）")
+            : "已关闭：不调用 Gemini 网页独立额度");
         refresh.Enabled = !busy;
         refresh.Text = busy ? "刷新中…" : "刷新";
         checkedLabel.Text = checkedAt is { } checkedTime ? $"检查于 {checkedTime:HH:mm}" : "每 5 分钟刷新";
@@ -286,7 +363,7 @@ internal sealed class QuotaPanel : Form
             pair.Controls.Add(left, 0, 0);
             var value = Label(row.Display, bold: true);
             value.AccessibleName = $"剩余 {row.Display}";
-            if (row.Remaining <= 10) value.ForeColor = Low;
+            if (row.Remaining <= 15) value.ForeColor = Low;
             pair.Controls.Add(value, 1, 0);
             Add(card, pair);
         }

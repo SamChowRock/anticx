@@ -46,13 +46,14 @@ replace_anticx_directory() (
 anticx_macos_build_key() (
     setopt localoptions pipefail
     cd -- "$1" || return 1
+    shift
     # Check only build inputs and toolchain, with stable paths across checkouts.
     {
         uname -m || return 1
         xcrun --show-sdk-version || return 1
         xcrun swiftc --version 2>&1 || return 1
         print -r -- "${QUOTA_METER_SIGN_IDENTITY:-local}"
-        shasum -a 256 build.sh Sources/*.swift Info.plist Resources/*(N) || return 1
+        shasum -a 256 build.sh Sources/*.swift Info.plist Resources/*(N) "$@" || return 1
     } | shasum -a 256 | cut -d ' ' -f 1
 )
 
@@ -61,4 +62,25 @@ anticx_macos_app_current() {
     [[ -x "$app/Contents/MacOS/QuotaMeter" && -f "$app/Contents/Resources/BuildInputs.sha256" ]] &&
         [[ "$(<"$app/Contents/Resources/BuildInputs.sha256")" == "$key" ]] &&
         /usr/bin/codesign --verify --strict "$app"
+}
+
+anticx_macos_check_upgrade_identity() {
+    local installed="$1" candidate="$2" requirements line designated=""
+    [[ -d "$installed" ]] || return 0
+    requirements=$(/usr/bin/codesign -d -r- "$installed" 2>&1) || return 1
+    for line in "${(@f)requirements}"; do
+        if [[ "$line" == 'designated => '* ]]; then
+            designated="${line#designated => }"
+            break
+        fi
+    done
+    # A prior ad hoc build has a content-specific identity and requires one migration.
+    if [[ -z "$designated" ]] || ! /usr/bin/codesign --verify --strict -R="$designated" "$candidate" 2>/dev/null; then
+        if [[ -n "$designated" && -z "${QUOTA_METER_SIGN_IDENTITY:-}" ]]; then
+            print -u2 '签名身份与当前安装的「AI 额度」不兼容，已保留现有安装。'
+            print -u2 '如需主动迁移签名身份，请显式设置 QUOTA_METER_SIGN_IDENTITY。'
+            return 1
+        fi
+        print -u2 '签名身份已更换，升级后可能需要重新允许「AI 额度」访问辅助功能。'
+    fi
 }

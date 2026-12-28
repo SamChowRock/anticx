@@ -3,20 +3,89 @@ import ApplicationServices
 
 enum GeminiQuota {
     static let bundleID = "com.google.GeminiMacOS"
+    // Allow two polling intervals before treating Gemini's own timestamp as stale.
+    static let maximumLiveAge: TimeInterval = 10 * 60
     private static let panelNames = [
         "usage limits", "usage",
         "用量限额", "用量限制", "使用限制", "使用量限制", "使用额度", "用量上限",
     ]
     private static let reloadNames = ["reload", "refresh", "刷新", "重新载入", "重新加载", "重新載入"]
     private static let settingsPrefixes = ["settings", "设置", "設定"]
+    private static var backgroundPreference: URL {
+        AutoOrchestration.preferencesDirectory.appendingPathComponent("gemini-background-quota")
+    }
+
+    static var readsInBackground: Bool { AutoOrchestration.isEnabled(at: backgroundPreference) }
+
+    static func setReadsInBackground(_ enabled: Bool) throws {
+        try AutoOrchestration.setEnabled(enabled, at: backgroundPreference)
+        if !enabled && !(AutoOrchestration.isEnabled() && GeminiWebOffload.isEnabled()) {
+            GeminiWebOffload.stopWarmHeadless()
+        }
+    }
 
     static func read() -> Reading {
-        GeminiQuotaCache.local.merge(readPage())
+        readsInBackground ? readWeb() : GeminiQuotaCache.local.merge(readPage())
+    }
+
+    private struct WebResponse: Decodable {
+        let status: String
+        let text: String?
+    }
+
+    private static func backgroundNode() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let nvm = home.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        let versions = (try? FileManager.default.contentsOfDirectory(at: nvm, includingPropertiesForKeys: nil)) ?? []
+        let managedNodes = versions.sorted {
+            $0.lastPathComponent.compare($1.lastPathComponent, options: .numeric) == .orderedDescending
+        }
+            .map { $0.appendingPathComponent("bin/node") }
+        let standardNodes = ["/opt/homebrew/bin/node", "/usr/local/bin/node"].map { URL(fileURLWithPath: $0) }
+        let search = [executable(named: "node")].compactMap { $0 } + managedNodes + standardNodes
+        var checked = Set<URL>()
+        return search.first { node in
+            guard checked.insert(node).inserted, FileManager.default.isExecutableFile(atPath: node.path),
+                  let response = try? Command(node, ["--version"], timeout: 2).collect(), response.status == 0,
+                  let version = String(data: response.data, encoding: .utf8), version.hasPrefix("v"),
+                  let major = version.dropFirst().split(separator: ".").first.flatMap({ Int($0) })
+            else { return false }
+            return major >= 22
+        }
+    }
+
+    private static func readWeb() -> Reading {
+        let unavailable = Reading(message: "Gemini 网页用量暂时无法读取，请稍后刷新。")
+        let nodeRequired = Reading(message: "Gemini 网页后台刷新需要 Node.js 22 或更高版本。")
+        guard let node = backgroundNode() else { return nodeRequired }
+        guard let runner = Bundle.main.url(forResource: "gemini_web", withExtension: "mjs") else { return unavailable }
+        guard let result = try? Command(node, [runner.path, "quota", "--timeout", "20"], timeout: 30).collect(),
+              result.status == 0, let response = try? JSONDecoder().decode(WebResponse.self, from: result.data)
+        else { return unavailable }
+        switch response.status {
+        case "ok":
+            return response.text.map { readWebUsage($0) } ?? unavailable
+        case "login":
+            return Reading(message: "请在专用 Chrome 窗口登录用于查询额度的 Google 账号，完成后关闭该窗口。",
+                           action: .geminiWebLogin)
+        case "close_login_window":
+            return Reading(message: "请关闭专用 Gemini 登录窗口，以便后台读取用量。")
+        case "node_version":
+            return nodeRequired
+        default:
+            return unavailable
+        }
+    }
+
+    static func readWebUsage(_ text: String, now: Date = .now) -> Reading {
+        let windows = parse(text, now: now).groups.flatMap(\.windows).filter { $0.isCurrentGemini(at: now) }
+        guard !windows.isEmpty else { return Reading(message: "Gemini 网页尚未提供可确认的最新用量。") }
+        return Reading(groups: [QuotaGroup(name: "", windows: windows)])
     }
 
     private static func readPage() -> Reading {
         guard AXIsProcessTrusted() else {
-            return Reading(message: "允许辅助功能访问后，即可读取 Gemini 用量限额页面。", action: .allowAccessibility)
+            return Reading(message: "读取 Gemini 需要辅助功能权限。如果开关已打开，请在系统设置中重新添加并允许当前版本的「AI 额度」。", action: .allowAccessibility)
         }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { !$0.isTerminated }
@@ -27,24 +96,24 @@ enum GeminiQuota {
             let (windows, result) = candidateWindowsWithRetry(of: application)
             if let page = findUsagePage(in: windows) {
                 let initial = parse(page.contents.text)
-                guard let reload = page.contents.reload, page.contents.reloadEnabled,
-                      AXUIElementPerformAction(reload, kAXPressAction as CFString) == .success else {
-                    return initial
+                guard let reload = page.contents.reload else { return initial }
+                if page.contents.reloadEnabled {
+                    guard AXUIElementPerformAction(reload, kAXPressAction as CFString) == .success else { return initial }
                 }
-                let reloadDeadline = ProcessInfo.processInfo.systemUptime + 3.6
-                for _ in 0..<8 {
+                let reloadDeadline = ProcessInfo.processInfo.systemUptime + 6
+                while true {
                     let remaining = reloadDeadline - ProcessInfo.processInfo.systemUptime
                     guard remaining > 0 else { break }
                     Thread.sleep(forTimeInterval: min(0.45, remaining))
                     let current = panelContents(page.window)
-                    let reading = parse(current.text)
-                    if !reading.groups.isEmpty && current.reloadEnabled { return reading }
+                    let now = Date.now
+                    let reading = parse(current.text, now: now)
+                    if current.reload != nil && current.reloadEnabled,
+                       reading.groups.flatMap(\.windows).contains(where: { $0.isCurrentGemini(at: now) }) {
+                        return reading
+                    }
                 }
-                if !initial.groups.isEmpty {
-                    var reading = initial
-                    reading.message = "刷新后未读到新数据，显示 Gemini 页面上的读数。"
-                    return reading
-                }
+                if !initial.groups.isEmpty { return initial }
                 return Reading(message: "Gemini 页面仍在加载，请稍后刷新。", action: .openGemini)
             }
             if result != .success { lastError = result }
@@ -236,6 +305,7 @@ enum GeminiQuota {
 
     static func parse(_ text: String, now: Date = .now) -> Reading {
         let text = text.precomposedStringWithCompatibilityMapping
+        let updatedAt = sourceUpdateDate(in: text, now: now)
         let sections: [(String, QuotaWindowKind, String)] = [
             ("5 小时", .fiveHour, #"(?i)\bcurrent usage\b|\b5[ -]hour (?:usage|limit)\b|当前用量|当前使用量|目前用量|目前使用量|5\s*小[時时](?:用量|额度|額度|限额|限額|限制)"#),
             ("每周", .weekly, #"(?i)\bweekly (?:limit|usage)\b|每[周週](?:用量)?(?:限[制额額]|上限|[额額]度)|[周週](?:限[额額]|[额額]度)"#),
@@ -268,7 +338,8 @@ enum GeminiQuota {
             let reset = match(#"(?i)(\bResets?[ \t]+[^\r\n]+|[^\r\n]*(?:重置|重設|刷新)[^\r\n]*)"#, in: body)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             windows[heading.1] = QuotaWindow(title: heading.0, kind: heading.1, remaining: 100 - value,
-                                            reset: reset.flatMap { resetDate($0, now: now) }, resetText: reset)
+                                            reset: reset.flatMap { resetDate($0, kind: heading.1, now: updatedAt ?? now) },
+                                            resetText: reset, sourceUpdatedAt: updatedAt)
         }
         guard !windows.isEmpty else {
             return Reading(message: "Gemini 用量限额页面暂未显示可读的百分比。", action: .openGemini)
@@ -277,7 +348,28 @@ enum GeminiQuota {
         return Reading(groups: [QuotaGroup(name: "", windows: ordered)])
     }
 
-    private static func resetDate(_ text: String, now: Date) -> Date? {
+    private static func sourceUpdateDate(in text: String, now: Date) -> Date? {
+        if text.range(of: #"(?i)\bupdated\s+just now\b|刚刚更新|剛剛更新|更新[于於]?\s*刚刚|更新[于於]?\s*剛剛"#,
+                      options: .regularExpression) != nil { return now }
+        let chineseAge = #"(\d+)\s*(秒|分钟|分鐘|分|小时|小時|天)\s*前"#
+        let elapsed = captures(#"(?i)\bupdated\s+(\d+)\s*(seconds?|secs?|s|minutes?|mins?|hours?|hrs?|days?)\s+ago\b"#, in: text)
+            ?? captures(#"更新[于於]?:?\s*"# + chineseAge, in: text)
+            ?? captures(chineseAge + #"\s*更新"#, in: text)
+        guard let elapsed, let amount = elapsed[0], let count = Int(amount), let unit = elapsed[1] else { return nil }
+        let scale: TimeInterval
+        switch unit.lowercased().first {
+        case "s", "秒": scale = 1
+        case "m", "分": scale = 60
+        case "h", "小": scale = 3600
+        case "d", "天": scale = 86400
+        default: return nil
+        }
+        let age = Double(count) * scale
+        guard age <= 365 * 86400 else { return nil }
+        return now.addingTimeInterval(-age)
+    }
+
+    private static func resetDate(_ text: String, kind: QuotaWindowKind, now: Date) -> Date? {
         guard let clock = captures(#"(?i)(?:(上午|下午)\s*)?(?<!\d)(\d{1,2}):(\d{2})(?:[ \t]*(AM|PM))?"#, in: text),
               let hourText = clock[1], var hour = Int(hourText),
               let minuteText = clock[2], let minute = Int(minuteText), minute < 60 else { return nil }
@@ -313,7 +405,10 @@ enum GeminiQuota {
         if today >= now || text.range(of: #"(?i)\btoday\b|今天|今日"#, options: .regularExpression) != nil {
             return today
         }
-        return calendar.date(byAdding: .day, value: 1, to: today)
+        guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: today) else { return nil }
+        // A time-only five-hour reset can roll past midnight, within its own window.
+        if kind == .fiveHour, tomorrow.timeIntervalSince(now) > 5 * 3600 + 60 { return today }
+        return tomorrow
     }
 
     private static func match(_ pattern: String, in text: String) -> String? {
@@ -391,5 +486,20 @@ enum GeminiQuota {
         }
         let enabled = reload.flatMap { attribute($0, kAXEnabledAttribute) as? Bool } ?? true
         return PanelContents(text: texts.joined(separator: "\n"), reload: reload, reloadEnabled: enabled)
+    }
+}
+
+extension QuotaWindow {
+    func geminiCacheExpired(at now: Date, legacyCapture: Date? = nil) -> Bool {
+        let maximumAge: TimeInterval = kind == .weekly ? 7 * 24 * 3600 : 5 * 3600
+        return reset.map { now >= $0 } == true || (sourceUpdatedAt ?? legacyCapture).map {
+            now.timeIntervalSince($0) >= maximumAge
+        } == true
+    }
+
+    func isCurrentGemini(at now: Date) -> Bool {
+        guard !isCached, let sourceUpdatedAt, sourceUpdatedAt <= now,
+              now.timeIntervalSince(sourceUpdatedAt) < GeminiQuota.maximumLiveAge else { return false }
+        return reset.map { now < $0 } ?? true
     }
 }

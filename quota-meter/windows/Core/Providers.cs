@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 
@@ -77,6 +79,10 @@ public sealed class Preferences
         provider == Provider.Gemini ? "gemini-model" : "antigravity-model");
 
     private string AutoOrchestrationPath => Path.Combine(DirectoryPath, "auto-orchestration");
+    private string GeminiWebOffloadPath => Path.Combine(DirectoryPath, "gemini-web-offload");
+    private string GeminiWebModelPath => Path.Combine(DirectoryPath, "gemini-web-model");
+    public string GeminiWebEndpointPath => Path.Combine(DirectoryPath, "gemini-web-endpoint.json");
+    public string GeminiWebProfilePath => Path.Combine(DirectoryPath, "gemini-web-profile");
     public string ActiveTakeoversPath => Path.Combine(DirectoryPath, "active-takeovers.json");
 
     public static bool IsProcessAlive(int pid)
@@ -160,14 +166,174 @@ public sealed class Preferences
 
     public void SaveAutoOrchestration(bool enabled)
     {
+        SaveToggle(AutoOrchestrationPath, enabled);
+        if (!enabled) StopWarmHeadlessIfNeeded();
+    }
+
+    public bool ReadGeminiWebOffload()
+    {
+        return ReadToggle(GeminiWebOffloadPath);
+    }
+
+    public void SaveGeminiWebOffload(bool enabled)
+    {
+        SaveToggle(GeminiWebOffloadPath, enabled);
+        if (!enabled) StopWarmHeadlessIfNeeded();
+    }
+
+    public string ReadGeminiWebModel()
+    {
+        try
+        {
+            var raw = File.ReadAllText(GeminiWebModelPath).Trim().ToLowerInvariant();
+            return raw is "helium" or "neon" or "auto" ? raw : "auto";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return "auto"; }
+    }
+
+    public void SaveGeminiWebModel(string? mode)
+    {
+        var normalized = (mode ?? "auto").Trim().ToLowerInvariant();
+        if (normalized is not ("auto" or "helium" or "neon"))
+            throw new IOException("Unsupported Gemini web mode.");
+        Directory.CreateDirectory(DirectoryPath);
+        var temporary = Path.Combine(DirectoryPath, $"{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temporary, normalized + "\n", new UTF8Encoding(false));
+            File.Move(temporary, GeminiWebModelPath, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
+    }
+
+    public void StopWarmHeadlessIfNeeded()
+    {
+        try
+        {
+            if (!File.Exists(GeminiWebEndpointPath)) return;
+            using var doc = JsonDocument.Parse(File.ReadAllText(GeminiWebEndpointPath));
+            var headful = doc.RootElement.TryGetProperty("headful", out var hf) && hf.ValueKind == JsonValueKind.True;
+            if (headful) return;
+            if (doc.RootElement.Field("pid").Number() is { } p && p > 0 && IsProcessAlive((int)p))
+            {
+                try
+                {
+                    using var proc = Process.GetProcessById((int)p);
+                    proc.Kill(entireProcessTree: true);
+                    proc.WaitForExit(1200);
+                }
+                catch { }
+            }
+            File.Delete(GeminiWebEndpointPath);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+    }
+
+    private static int AllocateLoopbackPort()
+    {
+        try
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            return ((IPEndPoint)listener.LocalEndpoint).Port;
+        }
+        catch { return 0; }
+    }
+
+    private bool ReadToggle(string path)
+    {
+        try
+        {
+            var value = File.ReadAllText(path).Trim();
+            return value.Equals("on", StringComparison.OrdinalIgnoreCase)
+                || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || value == "1";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    private void SaveToggle(string path, bool enabled)
+    {
         Directory.CreateDirectory(DirectoryPath);
         var temporary = Path.Combine(DirectoryPath, $"{Guid.NewGuid():N}.tmp");
         try
         {
             File.WriteAllText(temporary, (enabled ? "on" : "off") + "\n", new UTF8Encoding(false));
-            File.Move(temporary, AutoOrchestrationPath, overwrite: true);
+            File.Move(temporary, path, overwrite: true);
         }
         finally { File.Delete(temporary); }
+    }
+
+    public static string? FindChromeBrowser()
+    {
+        string?[] candidates =
+        [
+            Environment.GetEnvironmentVariable("ANTICX_GEMINI_WEB_BROWSER"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe"),
+        ];
+        return candidates.FirstOrDefault(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
+    }
+
+    public void OpenGeminiWebLogin()
+    {
+        var browser = FindChromeBrowser() ?? throw new IOException("未找到 Chrome 或 Edge 浏览器。");
+        Directory.CreateDirectory(GeminiWebProfilePath);
+        StopWarmHeadlessIfNeeded();
+
+        try
+        {
+            if (File.Exists(GeminiWebEndpointPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(GeminiWebEndpointPath));
+                var headful = doc.RootElement.TryGetProperty("headful", out var hf) && hf.ValueKind == JsonValueKind.True;
+                if (headful && doc.RootElement.Field("pid").Number() is { } existingPid && existingPid > 0 && IsProcessAlive((int)existingPid))
+                {
+                    var reusePsi = new ProcessStartInfo(browser) { UseShellExecute = false };
+                    reusePsi.ArgumentList.Add($"--user-data-dir={GeminiWebProfilePath}");
+                    reusePsi.ArgumentList.Add("--new-window");
+                    reusePsi.ArgumentList.Add("https://gemini.google.com/app");
+                    Process.Start(reusePsi);
+                    return;
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+
+        var port = AllocateLoopbackPort();
+        var psi = new ProcessStartInfo(browser) { UseShellExecute = false };
+        psi.ArgumentList.Add($"--remote-debugging-port={port}");
+        psi.ArgumentList.Add("--remote-debugging-address=127.0.0.1");
+        psi.ArgumentList.Add($"--user-data-dir={GeminiWebProfilePath}");
+        psi.ArgumentList.Add("--no-first-run");
+        psi.ArgumentList.Add("--no-default-browser-check");
+        psi.ArgumentList.Add("--new-window");
+        psi.ArgumentList.Add("https://gemini.google.com/app");
+        var started = Process.Start(psi);
+        if (port > 0)
+        {
+            var payload = JsonSerializer.Serialize(new
+            {
+                cdp_url = $"http://127.0.0.1:{port}",
+                port,
+                pid = started?.Id,
+                headful = true,
+                profile_dir = GeminiWebProfilePath,
+                started_at = DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"),
+                last_active_at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                active_requests = 0
+            }, new JsonSerializerOptions { WriteIndented = true });
+            var temporary = Path.Combine(DirectoryPath, $"{Guid.NewGuid():N}.tmp");
+            try
+            {
+                File.WriteAllText(temporary, payload + "\n", new UTF8Encoding(false));
+                File.Move(temporary, GeminiWebEndpointPath, overwrite: true);
+            }
+            finally { File.Delete(temporary); }
+        }
     }
 
     public string? Read(Provider provider)
