@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="330" viewBox="0 0 1040 330" role="img" aria-labelledby="title description">
+  <title id="title">从 Codex 接力到 Antigravity</title>
+  <desc id="description">示例中 Codex 的五小时额度剩余 8%。AntiCX 保存 Git 改动、决策和验证命令，Antigravity 在同一个工作区继续补写回归测试。</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#101427"/>
+      <stop offset="1" stop-color="#191632"/>
+    </linearGradient>
+    <linearGradient id="handoff" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop stop-color="#7769de"/>
+      <stop offset="1" stop-color="#b6a5ff"/>
+    </linearGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#b7afff" opacity=".16"/>
+    </pattern>
+  </defs>
+  <rect width="1040" height="330" rx="24" fill="url(#background)"/>
+  <rect x="1" y="1" width="1038" height="328" rx="23" fill="url(#dots)" stroke="#343053"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <g fill="#cac4ee" font-size="21">
+      <path d="M52 37h9l4 4h13v15H52z" fill="none" stroke="#aba0f6" stroke-width="2" stroke-linejoin="round"/>
+      <text x="90" y="54">同一个 Git 工作区</text>
+      <text x="988" y="54" text-anchor="end" fill="#b3accd">接力示例</text>
+    </g>
+
+    <rect x="48" y="78" width="386" height="174" rx="16" fill="#1a2038" stroke="#495475"/>
+    <rect x="606" y="78" width="386" height="174" rx="16" fill="#252144" stroke="#7969be"/>
+    <path d="M434 164h172" fill="none" stroke="url(#handoff)" stroke-width="2" stroke-dasharray="4 6"/>
+    <circle cx="520" cy="164" r="27" fill="#353060" stroke="#9384ed"/>
+    <path d="M509 164h21m-7-7 7 7-7 7" fill="none" stroke="#e2daff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="520" y="224" text-anchor="middle" fill="#d4cafd" font-size="20" font-weight="600">保存进度</text>
+
+    <text x="72" y="122" fill="#f4f3ff" font-size="29" font-weight="700">Codex</text>
+    <rect x="342" y="96" width="68" height="36" rx="9" fill="#492941"/>
+    <text x="376" y="121" text-anchor="middle" fill="#ffc0cc" font-size="23" font-weight="700">8%</text>
+    <text x="72" y="161" fill="#cbcfe4" font-size="21">5 小时额度</text>
+    <rect x="72" y="177" width="338" height="6" rx="3" fill="#343a57"/>
+    <rect x="72" y="177" width="27" height="6" rx="3" fill="#ff95ad"/>
+    <text x="72" y="223" fill="#f4f3ff" font-size="22" font-weight="600">已定位订单重试问题</text>
+
+    <text x="630" y="122" fill="#f4f3ff" font-size="29" font-weight="700">Antigravity</text>
+    <rect x="856" y="96" width="112" height="36" rx="9" fill="#2d414d"/>
+    <circle cx="873" cy="114" r="4" fill="#93f1ce"/>
+    <text x="888" y="121" fill="#aff5da" font-size="19" font-weight="600">接力中</text>
+    <text x="630" y="166" fill="#f4f3ff" font-size="22" font-weight="600">继续补写回归测试</text>
+    <rect x="630" y="187" width="338" height="43" rx="8" fill="#19172e"/>
+    <text x="644" y="215" fill="#d4cafd" font-size="19" font-family="ui-monospace, Menlo, Consolas, monospace">tests/test_orders.py</text>
+
+    <path d="M48 274h944" stroke="#3c365d"/>
+    <text x="520" y="306" text-anchor="middle" fill="#cac4ee" font-size="20">交接包含 Git 改动、已定决策与验证命令</text>
+  </g>
+</svg>

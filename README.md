@@ -1,75 +1,127 @@
-# AntiCX · 在主对话里跟进其他 Agent
+# AntiCX
 
-在 **Codex 或 Antigravity** 里发起任务，直接看谁在处理、做到了哪一步、返回了什么。你可以继续追问、取消指定任务，或回放之前的协作记录。
+## 核心功能
 
-**[下载与快速开始](#下载与快速开始)** · [协作任务指南](docs/tasks.md) · [macOS](quota-meter/macos/README.md) · [Windows](quota-meter/windows/README.md)
+### 低额度接力
 
-## 在主对话展开执行过程
+Codex 和 Antigravity 双向续跑。额度剩余 15% 或更少时，可授权有额度的一端接手。
 
-> 列出这个项目里的协作任务，我想展开看它们正在做什么。
+<img src="docs/screenshots/handoff-overview.svg" width="640" alt="低额度接力示意图">
 
-在支持 MCP Apps 的会话中，点任务下方的 **展开执行过程**，就能看见执行步骤、命令、文件变更和回复。展开后每 2 秒刷新，收起或暂停只影响显示，后台任务继续执行。
+### 额度监控
 
-<img src="docs/screenshots/task-view.png" width="600" alt="Codex 接力任务已展开，显示修改测试文件和运行 pytest 的时间线。下方 Gemini 只读复核任务可单独展开。">
+在菜单栏或托盘查看 Codex、Antigravity、Gemini 的剩余额度和重置时间，设置默认模型与推理档位。
 
-上图是离线测试宿主中的实际卡片，任务数据为模拟示例。卡片需要[接入新版 MCP 桥接](docs/tasks.md#展开实时执行过程)。[Antigravity App](https://antigravity.google/docs/mcp-apps/) 支持内嵌卡片。未提供该能力的 Codex 等会话通过命令输出或文字进度跟随。
+<img src="docs/screenshots/live-quota.jpg" width="640" alt="macOS AI 额度面板的实拍截图">
 
-## 在原生子会话里跟踪一个任务
+### Gemini 只读复核
 
-> 用原生子 Agent 跟踪刚才的 Gemini 复核。只观察进度，不要重新派发。
+把方案或改动交给 Gemini 独立复核，分享范围由你授权。
 
-在已开启自动编排且支持原生子 Agent 的会话中，主 Agent 可以为运行中的任务创建一个**观察员**。点击宿主显示的子会话，就能单独看这项任务的新增日志。外部任务仍由原来的 CLI 执行，关闭观察不会取消它。
+<img src="docs/screenshots/gemini-review.png" width="640" alt="Gemini 网页只读任务的历史记录卡片截图">
 
-观察员会额外消耗宿主模型额度，只有明确要求时才创建。查看[两端的安装方式、入口与限制](docs/tasks.md#原生子会话观察)。
+### 对话内跟进
 
-## 在 Codex 里试一次
+在主对话查看任务进度与日志，直接追问、取消或回放。
 
-安装插件，在「AI 额度」中开启「自动编排」，登录 `agy` 并选好 Gemini 模型。然后在项目对话中输入：
+<img src="docs/screenshots/task-progress.png" width="640" alt="已完成的 Codex 接力任务时间线截图">
 
-> 让 Gemini 只读复核“下单超时后直接重试”这个方案。只发这句话，不分享仓库。把进度和结论告诉我。
+## 下载与快速开始
 
-主 Agent 会汇报任务编号和进度。收到回复后，继续说 **“追问它，怎么写回归测试？可以附上刚才的回复。”**
+在仓库根目录按平台安装。
 
-以下是离线演示的任务记录节选，回复由测试程序模拟。实际聊天排版由主 Agent 决定。
+- **macOS / Linux** · `zsh install.sh`（Linux 仅安装插件）
+- **Windows** · 将 [x64 ZIP][windows-x64-download] 放到 `quota-meter/releases/`，运行 `.\Install.ps1`。
 
-```text
-Codex → Gemini · 只读复核 · 已完成 · #1451b784 · gemini-demo
-任务  下单超时后直接重试，有什么风险？
-回复  超时后直接重试可能重复下单，建议复用同一个幂等键。
+需要跨 Agent 协作时，登录对应 CLI，在「AI 额度」里开启「自动编排」，再打开新的项目会话。
 
-Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
-任务  怎么写回归测试？
-回复  模拟两次并发提交，断言只生成一笔订单。
-```
+[协作任务指南](docs/tasks.md) · [macOS 使用说明](quota-meter/macos/README.md) · [Windows 使用说明](quota-meter/windows/README.md)
 
-还可以直接说 **“展开刚才的复核”**、**“取消刚才的复核”** 或 **“回放这次追问”**。[查看命令、授权范围与记录保存方式](docs/tasks.md)
+<details>
+<summary>试用示例与截图</summary>
 
-## 查看额度与后台接力
+### 在 Codex 里试一次
 
-用 **「AI 额度」（AI Quota Meter）** 查看 Codex、Antigravity 和 Gemini 的剩余额度与重置时间。额度不足时，Codex 和 Antigravity 可以在获得授权后接手彼此的任务。
+登录 `agy` 并在「AI 额度」里选好 Gemini 模型。在开启自动编排的项目对话里输入：
 
-<p align="center">
-  <img src="docs/screenshots/quota.png" width="380" alt="macOS 菜单栏 Cx 显示 72%。点开面板可见 Codex 的 5 小时额度剩余 72%，每周剩余 58%，下方可选默认模型和推理档位。">
-  <img src="docs/screenshots/relay.png" width="380" alt="自动编排已开启，Codex 的 5 小时额度剩余 8%。菜单栏出现 ⇄，后台接力显示 Antigravity 正在接手任务，并提供日志入口。">
-</p>
+> 请 Gemini 只读复核“下单超时后直接重试”这个方案。只发这句话，不分享仓库。
 
-*macOS 局部截图，使用示例数据。菜单栏从左到右依次为 Codex（Cx）、Antigravity 的 Gemini 组（A）和第三方模型组（cc）、Gemini 聊天（G）。*
+接下来可以说“展开刚才的复核”，或在收到回复后说“追问它，怎么写回归测试？可以附上它的上一轮回复。”
 
-1. **打开面板。** 在 macOS 点击菜单栏的额度数字，在 Windows 点击任务栏右下角的三色托盘图标。
-2. **查看额度，选择模型。** 图中的 `Cx 72%` 表示 Codex 的 5 小时额度还剩 72%。在额度下方选择「默认模型」和「推理档位」，无需开启「自动编排」。
-3. **按需开启接力。** 「自动编排」默认关闭。装好协作插件后，可在面板顶部打开开关。看到 `⇄` 时，展开面板查看「后台接力」中的任务方向和进度，点「日志」查看详情。
+### 在主对话展开执行过程
 
-## 核心能力
+支持 MCP Apps 的会话在[接入新版桥接](docs/tasks.md#展开实时执行过程)后可展开实时卡片，也可以[在原生子会话里跟踪任务](docs/tasks.md#原生子会话观察)。
 
-- **三端额度实时监控**：在 macOS 菜单栏（`Cx` / `A` / `G`）或 Windows 系统托盘查看 **Codex**、**Antigravity**、**Gemini** 的剩余额度百分比/次数与重置时间（每 5 分钟自动刷新，支持手动刷新）。
-- **统一默认模型与推理档位**：在「AI 额度」面板直接选择三端默认模型与推理档位，协作技能与接力脚本实时读取配置，**不硬编码任何模型 ID**，也支持设为**「按协作规则」**根据实时可用额度动态选型。
-- **自动编排总开关**：面板顶部提供「自动编排」开关（默认关闭），写入 `AI Quota Meter/auto-orchestration`（`on`/`off`）。仅打开时才允许触发跨 Agent 协作、上下文状态读写与低额度接力；关闭时所有工具与插件自动静默，全部由当前 Agent 独立完成。
-- **Codex ↔ Antigravity 双主控对称协作**：自动识别当前所在的本地编程 Agent（**Codex** 或 **Antigravity**）作为任务入口与唯一代码写入方；**Gemini** 仅作为按需调用的只读需求梳理与方案复核角色，不作为主 Agent。
-- **免污染上下文共享与全链路脱敏**：协作文件统一存放在工作区 `.anticx/` 并自动写入 `git info/exclude`（既在 `workspace-write` 沙箱读写白名单内，又不污染 `git status` 和 `.gitignore`）；跨模型提取日志、测试输出与 diff 时自动脱敏 API Key、Token、私钥与连接串密码。
-- **结构化独立盲审（防确认偏误）**：通过 `prepare_review_pack` 自动锚定任务初始 `base_head`，一键合成「任务目标 + `D-xxx` 已拍板决策 + 脱敏净 Unified Diff」，刻意剥离编码方对话推理过程，供对端模型按 `[P0]/[P1]/[P2]` + `file:line` 做无偏误审查。
-- **≤ 15% 低额度双向接力（自动打包 + Session Delta 续跑 + 桌面通知）**：突发限额未手写 `handoff.md` 时自动采集 Git 实时态并按预算截取本地原生会话日志兜底；切回原 Agent 时优先通过 `resume` 恢复原会话并仅注入期间增量（仅在满足下方安全条件时自动回退一次）；接管进度实时显示在菜单栏/托盘（`⇄`）并在完成或异常退出时推送系统通知。
+### 查看额度与后台接力
 
----
+<img src="docs/screenshots/relay.png" width="360" alt="后台接力面板显示 Antigravity 正在接手任务，并提供日志入口。">
+
+*截图使用示例数据。当前 macOS 菜单栏显示 `Cx`、`A` 和 `G`。*
+
+</details>
+
+<details>
+<summary>安装选项、数据源与 MCP 配置</summary>
+
+- **macOS** 仅在源码、资源、工具链和签名配置一致时复用本地签名构建。升级先验证新应用，替换或启动失败时恢复旧版。用 `--rebuild` 强制重建，或用 `--skip-app`、`--skip-antigravity`、`--skip-codex`、`--no-launch` 调整安装步骤。
+- **Windows** 安装器先解包并验证程序，复用相同内容，替换或启动失败时恢复旧目录。`-Rebuild` 从源码重新打包，`-PackagePath` 指定本地 ZIP，`-NoShortcut` 跳过开始菜单快捷方式。
+
+桌面应用和 Antigravity 插件升级时，终端会输出备份路径。Windows ZIP 重新打包也会保留前一个发行包。Codex 插件继续由 Codex CLI 安装并报告错误。
+
+### 1. 单独运行「AI 额度」桌面端
+
+- **macOS 13+（Apple Silicon）**：解压 [AIQuotaMeter-macos-arm64.zip][macos-arm64-download]，将 `AI 额度.app` 拖入「应用程序」。此包使用临时签名，未经 Apple 公证，首次打开可能被系统拦截。也可从源码运行 `zsh install.sh --skip-antigravity --skip-codex`。详见 [macOS 安装与使用说明](quota-meter/macos/README.md)。
+- **Windows (x64)**：解压 [AIQuotaMeter-win-x64.zip][windows-x64-download] 后运行 `AIQuotaMeter.exe` → 详见 [Windows 安装与使用说明](quota-meter/windows/README.md)
+
+初次使用时按需连接数据源：
+- **Codex**：本机安装并登录 Codex CLI。
+- **Antigravity & Gemini 模型列表**：本机安装 Antigravity CLI 并执行 `agy login`（需 `1.5.22+` 支持 `agy usage --json`）。
+- **Gemini 聊天额度**：打开已登录的 Gemini「设置 → Usage limits（用量限制）」页面（macOS 需授权辅助功能；Windows 支持 UI Automation 自动读取或复制页面文本后点「读取剪贴板」）。
+
+### 2. 安装 AntiCX Plugin 或手动使用接力脚本
+
+- **Antigravity Plugin（`anticx`）**：位于 [antigravity-plugin/anticx/](antigravity-plugin/anticx/)，详见 [Antigravity 插件说明](antigravity-plugin/anticx/README.md)。
+  ```sh
+  zsh antigravity-plugin/install.sh
+  ```
+- **Codex Plugin（`anticx@anticx-local`）**：位于 [codex-plugin/](codex-plugin/plugins/anticx/README.md)，详见 [Codex 插件说明](codex-plugin/plugins/anticx/README.md)。
+  ```sh
+  zsh codex-plugin/install.sh
+  ```
+- **常用 CLI 操作示例**（脚本位于 [agentbridge-kit/current/takeover.py](agentbridge-kit/current/takeover.py) 或各插件 `skills/anticx/scripts/takeover.py`）：
+  ```sh
+  # 1. 记录当前进展与编号决策（自动排除 .anticx/，不污染 git status）
+  python3 agentbridge-kit/current/takeover.py checkpoint update \
+    --status "完成接口层改造，待补边界测试" \
+    --decision "所有协作快照存入 .anticx/" \
+    --verify-cmd "pytest -q" \
+    --by agy
+
+  # 2. 生成锚定初始 base_head 的脱敏独立盲审包
+  python3 agentbridge-kit/current/takeover.py review-pack --goal "检查并发锁与回退分支"
+
+  # 3. Codex -> Antigravity 低额度接力（未传 handoff.md 时自动合成兜底交接包）
+  python3 agentbridge-kit/current/takeover.py --target agy
+
+  # 4. Antigravity -> Codex 切回接力（自动识别原会话执行 Delta resume，仅在确认可安全重试时回退一次）
+  python3 agentbridge-kit/current/takeover.py --target codex
+
+  # 5. 按需检索上一任对话切片 / 查看 AI 改动归属历史
+  python3 agentbridge-kit/current/takeover.py transcript --query "AssertionError"
+  python3 agentbridge-kit/current/takeover.py history
+  ```
+
+### 3. 接入 AgentBridge MCP（可选，推荐）
+
+- **macOS**：将 MCP 入口指向 [quota-meter/macos/AgentBridge/bridge.mjs](quota-meter/macos/AgentBridge/bridge.mjs)。
+  - **零依赖独立模式**：即使未安装 `@rodolfonobrega/agentbridge`，也可直接提供 `get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack` 四个上下文与盲审工具。仓库内桥接还可调用 Python [协作任务工具](docs/tasks.md)（支持换行 JSON-RPC 与 `Content-Length` 双帧协议）。
+  - **完整桥接合并模式**：在同目录安装 `@rodolfonobrega/agentbridge` 后，自动合并暴露 `ask_agy`、`ask_codex`、`dispatch_*`、`check_quota` 等跨端调用工具，并实时读取 `AI Quota Meter/gemini-model` 最新配置。
+- **Windows**：可直接挂载 [quota-meter/windows/AgentBridge/bridge.mjs](quota-meter/windows/AgentBridge/bridge.mjs) 使用独立上下文工具，或在已安装本地 Node AgentBridge MCP 的前提下运行 [quota-meter/windows/AgentBridge/Connect-Codex.ps1](quota-meter/windows/AgentBridge/Connect-Codex.ps1) 联动完整桥接与托盘模型选择。
+
+</details>
+
+<details>
+<summary>协作架构、实现与开发</summary>
 
 ## 协作架构与联动机制
 
@@ -148,75 +200,6 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
 
 ---
 
-## 下载与快速开始
-
-### 一键全量安装（推荐：「AI 额度」桌面端 + Antigravity Plugin + Codex Plugin）
-
-- **macOS / Linux**：
-  ```sh
-  zsh install.sh
-  ```
-  已签名的本机构建只在源码、资源、工具链和签名配置一致时复用。升级会先验证新应用，保留旧版，替换或启动失败时恢复旧版。可用 `--rebuild` 强制重建，或用 `--skip-app`、`--skip-antigravity`、`--skip-codex`、`--no-launch` 调整安装步骤。Linux 只执行插件相关步骤。
-- **Windows (PowerShell)**：将 [Windows x64 发行 ZIP][windows-x64-download] 保存到 `quota-meter/releases/` 后运行以下命令。
-  ```powershell
-  .\Install.ps1
-  ```
-  安装器先解包并检查程序，再替换现有安装。相同内容会复用，替换或启动失败时恢复旧目录。`-Rebuild` 用当前源码生成并安装新包，`-PackagePath` 可指定本地 ZIP。使用 `-NoShortcut` 可跳过开始菜单快捷方式。
-
-桌面应用和 Antigravity 插件升级时，终端会输出备份路径。Windows ZIP 重新打包也会保留前一个发行包。Codex 插件继续由 Codex CLI 安装并报告错误。
-
-### 1. 单独运行「AI 额度」桌面端
-
-- **macOS 13+（Apple Silicon）**：解压 [AIQuotaMeter-macos-arm64.zip][macos-arm64-download]，将 `AI 额度.app` 拖入「应用程序」。此包使用临时签名，未经 Apple 公证，首次打开可能被系统拦截。也可从源码运行 `zsh install.sh --skip-antigravity --skip-codex`。详见 [macOS 安装与使用说明](quota-meter/macos/README.md)。
-- **Windows (x64)**：解压 [AIQuotaMeter-win-x64.zip][windows-x64-download] 后运行 `AIQuotaMeter.exe` → 详见 [Windows 安装与使用说明](quota-meter/windows/README.md)
-
-初次使用时按需连接数据源：
-- **Codex**：本机安装并登录 Codex CLI。
-- **Antigravity & Gemini 模型列表**：本机安装 Antigravity CLI 并执行 `agy login`（需 `1.5.22+` 支持 `agy usage --json`）。
-- **Gemini 聊天额度**：打开已登录的 Gemini「设置 → Usage limits（用量限制）」页面（macOS 需授权辅助功能；Windows 支持 UI Automation 自动读取或复制页面文本后点「读取剪贴板」）。
-
-### 2. 安装 AntiCX Plugin 或手动使用接力脚本
-
-- **Antigravity Plugin（`anticx`）**：位于 [antigravity-plugin/anticx/](antigravity-plugin/anticx/)，详见 [Antigravity 插件说明](antigravity-plugin/anticx/README.md)。
-  ```sh
-  zsh antigravity-plugin/install.sh
-  ```
-- **Codex Plugin（`anticx@anticx-local`）**：位于 [codex-plugin/](codex-plugin/plugins/anticx/README.md)，详见 [Codex 插件说明](codex-plugin/plugins/anticx/README.md)。
-  ```sh
-  zsh codex-plugin/install.sh
-  ```
-- **常用 CLI 操作示例**（脚本位于 [agentbridge-kit/current/takeover.py](agentbridge-kit/current/takeover.py) 或各插件 `skills/anticx/scripts/takeover.py`）：
-  ```sh
-  # 1. 记录当前进展与编号决策（自动排除 .anticx/，不污染 git status）
-  python3 agentbridge-kit/current/takeover.py checkpoint update \
-    --status "完成接口层改造，待补边界测试" \
-    --decision "所有协作快照存入 .anticx/" \
-    --verify-cmd "pytest -q" \
-    --by agy
-
-  # 2. 生成锚定初始 base_head 的脱敏独立盲审包
-  python3 agentbridge-kit/current/takeover.py review-pack --goal "检查并发锁与回退分支"
-
-  # 3. Codex -> Antigravity 低额度接力（未传 handoff.md 时自动合成兜底交接包）
-  python3 agentbridge-kit/current/takeover.py --target agy
-
-  # 4. Antigravity -> Codex 切回接力（自动识别原会话执行 Delta resume，仅在确认可安全重试时回退一次）
-  python3 agentbridge-kit/current/takeover.py --target codex
-
-  # 5. 按需检索上一任对话切片 / 查看 AI 改动归属历史
-  python3 agentbridge-kit/current/takeover.py transcript --query "AssertionError"
-  python3 agentbridge-kit/current/takeover.py history
-  ```
-
-### 3. 接入 AgentBridge MCP（可选，推荐）
-
-- **macOS**：将 MCP 入口指向 [quota-meter/macos/AgentBridge/bridge.mjs](quota-meter/macos/AgentBridge/bridge.mjs)。
-  - **零依赖独立模式**：即使未安装 `@rodolfonobrega/agentbridge`，也可直接提供 `get_checkpoint`、`update_checkpoint`、`read_handoff_transcript`、`prepare_review_pack` 四个上下文与盲审工具。仓库内桥接还可调用 Python [协作任务工具](docs/tasks.md)（支持换行 JSON-RPC 与 `Content-Length` 双帧协议）。
-  - **完整桥接合并模式**：在同目录安装 `@rodolfonobrega/agentbridge` 后，自动合并暴露 `ask_agy`、`ask_codex`、`dispatch_*`、`check_quota` 等跨端调用工具，并实时读取 `AI Quota Meter/gemini-model` 最新配置。
-- **Windows**：可直接挂载 [quota-meter/windows/AgentBridge/bridge.mjs](quota-meter/windows/AgentBridge/bridge.mjs) 使用独立上下文工具，或在已安装本地 Node AgentBridge MCP 的前提下运行 [quota-meter/windows/AgentBridge/Connect-Codex.ps1](quota-meter/windows/AgentBridge/Connect-Codex.ps1) 联动完整桥接与托盘模型选择。
-
----
-
 ## 目录结构
 
 | 路径 | 说明 |
@@ -251,6 +234,8 @@ Codex → Gemini · 追问 1451b784 · 已完成 · #c7090951 · gemini-demo
   ```powershell
   .\quota-meter\windows\Publish.ps1
   ```
+
+</details>
 
 [macos-arm64-download]: https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-macos-arm64.zip
 [windows-x64-download]: https://github.com/SamChowRock/anticx/releases/download/v1.1.0/AIQuotaMeter-win-x64.zip
