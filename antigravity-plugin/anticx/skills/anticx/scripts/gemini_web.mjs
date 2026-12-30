@@ -13,7 +13,7 @@
  *    markdown delta slicing, and immediate action-bar completion).
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -24,7 +24,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
@@ -203,19 +202,6 @@ function findChromeBinary() {
 
 function emitEvent(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
-}
-
-function findFreePort() {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 async function readStdin() {
@@ -436,66 +422,93 @@ function parsePortFromBaseUrl(baseUrl) {
 }
 
 async function discoverLiveEndpoint(requireManagedProfile = false) {
-  const epPath = endpointFilePath();
-  const recorded = readJsonSafe(epPath);
-  if (recorded?.cdp_url) {
-    const baseUrl = String(recorded.cdp_url).replace(/\/+$/, "");
-    if (requireManagedProfile &&
-        (recorded.profile_dir !== profileDir() || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseUrl))) {
-      throw new Error("Gemini browser endpoint does not match the managed profile.");
+  const recorded = readJsonSafe(endpointFilePath());
+  const savedUrl = String(recorded?.cdp_url || "").replace(/\/+$/, "");
+  const matchesProfile = recorded?.profile_dir === profileDir() && /^http:\/\/127\.0\.0\.1:\d+$/.test(savedUrl);
+  const baseUrl = !requireManagedProfile || matchesProfile ? savedUrl : "";
+  let versionInfo = await probeCdpBaseUrl(baseUrl);
+  if (!versionInfo) {
+    const recovered = await readNativeChromeEndpoint() ?? await recoverLegacyMacEndpoint();
+    if (recovered) {
+      rememberBrowser(recovered);
+      return recovered;
     }
-    const versionInfo = await probeCdpBaseUrl(baseUrl, 1200);
-    if (versionInfo) {
-      const ua = String(versionInfo["User-Agent"] || "");
-      const headful =
-        typeof recorded.headful === "boolean"
-          ? recorded.headful
-          : !ua.includes("HeadlessChrome/");
-      return {
-        cdpBaseUrl: baseUrl,
-        port: Number(recorded.port) || parsePortFromBaseUrl(baseUrl),
-        pid: Number(recorded.pid) || null,
-        headful,
-        versionInfo,
-      };
-    }
-    unlinkSafe(epPath);
+    // A missed probe does not mean the browser exited. Keep its record and retry once.
+    versionInfo = await probeCdpBaseUrl(baseUrl);
   }
+  if (!versionInfo) return null;
+  return {
+    cdpBaseUrl: baseUrl,
+    port: parsePortFromBaseUrl(baseUrl),
+    pid: Number(recorded.pid) || null,
+    headful: typeof recorded.headful === "boolean"
+      ? recorded.headful : !String(versionInfo["User-Agent"] || "").includes("HeadlessChrome/"),
+    versionInfo,
+  };
+}
 
-  // Fallback: inspect Chrome's native DevToolsActivePort in gemini-web-profile.
+async function readNativeChromeEndpoint() {
+  let portText, browserPath;
   try {
-    const raw = readFileSync(join(profileDir(), "DevToolsActivePort"), "utf8");
-    const port = Number.parseInt((raw.split(/\r?\n/)[0] || "").trim(), 10);
-    if (port > 0 && port < 65536) {
-      const baseUrl = `http://127.0.0.1:${port}`;
-      const versionInfo = await probeCdpBaseUrl(baseUrl, 1200);
-      if (versionInfo) {
-        const ua = String(versionInfo["User-Agent"] || "");
-        const headful = !ua.includes("HeadlessChrome/");
-        const lockPid = cleanStaleSingletonLock(profileDir());
-        atomicWriteJson(epPath, {
-          cdp_url: baseUrl,
-          port,
-          pid: lockPid || null,
-          headful,
-          profile_dir: profileDir(),
-          started_at: new Date().toISOString(),
-          last_active_at: Date.now(),
-          active_requests: 0,
-        });
-        return {
-          cdpBaseUrl: baseUrl,
-          port,
-          pid: lockPid || null,
-          headful,
-          versionInfo,
-        };
-      }
-    }
+    [portText, browserPath] = readFileSync(join(profileDir(), "DevToolsActivePort"), "utf8").split(/\r?\n/);
   } catch {
-    // no DevToolsActivePort
+    return null;
   }
-  return null;
+  const port = Number(portText);
+  if (!/^\d{1,5}$/.test(portText) || port < 1 || port > 65535 ||
+      !/^\/devtools\/browser\/[\w-]+$/.test(browserPath)) return null;
+  const cdpBaseUrl = `http://127.0.0.1:${port}`;
+  const versionInfo = await probeCdpBaseUrl(cdpBaseUrl);
+  // A stale port can belong to another Chrome instance. Match the browser's socket as well.
+  if (versionInfo?.webSocketDebuggerUrl !== `ws://127.0.0.1:${port}${browserPath}`) return null;
+  return {
+    cdpBaseUrl,
+    port,
+    pid: cleanStaleSingletonLock(profileDir()),
+    headful: !String(versionInfo["User-Agent"] || "").includes("HeadlessChrome/"),
+    versionInfo,
+  };
+}
+
+async function recoverLegacyMacEndpoint() {
+  // Earlier macOS launches used a fixed port, so Chrome did not write DevToolsActivePort.
+  if (process.platform !== "darwin") return null;
+  const dir = profileDir();
+  const pid = cleanStaleSingletonLock(dir);
+  const browser = findChromeBinary();
+  if (!pid || !browser) return null;
+  let command;
+  try {
+    command = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "command="], {
+      encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return null;
+  }
+  const args = `${command} `;
+  const port = Number(args.match(/ --remote-debugging-port=(\d+) /)?.[1]);
+  if (!command.startsWith(`${browser} `) || !args.includes(` --user-data-dir=${dir} `) ||
+      !args.includes(" --remote-debugging-address=127.0.0.1 ") || !(port > 0 && port <= 65535)) return null;
+  const cdpBaseUrl = `http://127.0.0.1:${port}`;
+  const versionInfo = await probeCdpBaseUrl(cdpBaseUrl);
+  if (!versionInfo?.webSocketDebuggerUrl?.startsWith(`ws://127.0.0.1:${port}/devtools/browser/`)) return null;
+  return { cdpBaseUrl, port, pid, headful: !/ --headless(?:=\S+)? /.test(args), versionInfo };
+}
+
+function rememberBrowser(live) {
+  const path = endpointFilePath();
+  const recorded = readJsonSafe(path);
+  if (recorded?.cdp_url === live.cdpBaseUrl && recorded.profile_dir === profileDir()) return;
+  atomicWriteJson(path, {
+    cdp_url: live.cdpBaseUrl,
+    port: live.port,
+    pid: live.pid || null,
+    headful: live.headful,
+    profile_dir: profileDir(),
+    started_at: new Date().toISOString(),
+    last_active_at: Date.now(),
+    active_requests: 0,
+  });
 }
 
 function updateEndpointActivity(deltaActiveRequests = 0, expectedEndpoint = null) {
@@ -542,30 +555,29 @@ async function closeBrowserGracefully(live) {
     await delay(250);
   }
 
+  const stillRunning = isPidAlive(live.pid) || await probeCdpBaseUrl(live.cdpBaseUrl, 350);
   const ep = readJsonSafe(endpointFilePath());
-  if (!ep || !live.port || Number(ep.port) === Number(live.port)) {
+  if (!stillRunning && ep?.cdp_url === live.cdpBaseUrl && (!ep.pid || ep.pid === live.pid)) {
     unlinkSafe(endpointFilePath());
   }
   cleanStaleSingletonLock(profileDir());
 }
 
-async function waitForCdpEndpoint(baseUrl, timeoutMs = 15000, childProc = null) {
+async function waitForCdpEndpoint(probe, timeoutMs, childProc = null) {
   const deadline = Date.now() + timeoutMs;
-  let lastError = null;
   while (Date.now() < deadline) {
-    if (childProc && childProc.exitCode !== null) {
+    const endpoint = await probe();
+    if (endpoint) return endpoint;
+    if (childProc && (childProc.exitCode !== null || childProc.signalCode)) {
       const lockPid = cleanStaleSingletonLock(profileDir());
       const hint = lockPid
-        ? `（检测到未托管 Chrome 进程 PID ${lockPid} 占用了配置目录，请先退出该 Chrome 窗口后重试）`
+        ? `（专用 Chrome PID ${lockPid} 正在使用配置目录）`
         : "（请检查专用 Gemini 登录窗口是否被旧版无调试端口的 Chrome 占用）";
       throw new Error(`Chrome 启动后立即退出${hint}。`);
     }
-    const info = await probeCdpBaseUrl(baseUrl, 1000);
-    if (info) return info;
-    lastError = new Error(baseUrl);
     await delay(120);
   }
-  throw new Error(`等待 Chrome 调试端口就绪超时：${lastError?.message || baseUrl}`);
+  throw new Error("等待 Chrome 调试端口就绪超时。");
 }
 
 function normalizeCleanUserAgent(rawUa) {
@@ -830,23 +842,22 @@ async function runWatchdog(opts) {
   while (true) {
     await delay(checkIntervalMs);
     const versionInfo = await probeCdpBaseUrl(cdpBaseUrl, 1200);
+    const ep = readJsonSafe(endpointFilePath());
+    if (ep?.cdp_url && (ep.cdp_url !== cdpBaseUrl ||
+        (opts.chromePid && ep.pid && Number(ep.pid) !== opts.chromePid))) return 0;
+    const pid = opts.chromePid || Number(ep?.pid) || null;
     if (!versionInfo) {
-      const ep = readJsonSafe(endpointFilePath());
-      if (ep && Number(ep.port) === port) {
+      if (isPidAlive(pid)) continue;
+      if (ep?.cdp_url === cdpBaseUrl) {
         unlinkSafe(endpointFilePath());
       }
-      return 0;
-    }
-
-    const ep = readJsonSafe(endpointFilePath());
-    if (ep && ep.port && Number(ep.port) !== port) {
       return 0;
     }
 
     const live = {
       cdpBaseUrl,
       port,
-      pid: opts.chromePid || Number(ep?.pid) || null,
+      pid,
       headful: false,
       versionInfo,
     };
@@ -854,6 +865,12 @@ async function runWatchdog(opts) {
     if ((!isAutoOrchestrationEnabled() || !isGeminiWebOffloadEnabled()) && !readToggle("gemini-background-quota")) {
       await closeBrowserGracefully(live);
       return 0;
+    }
+
+    if (!ep) {
+      const native = await readNativeChromeEndpoint();
+      if (native?.cdpBaseUrl === cdpBaseUrl) rememberBrowser(live);
+      continue;
     }
 
     const activeReqs = Number(ep?.active_requests || 0);
@@ -1414,12 +1431,10 @@ async function launchLoginWindow(opts) {
   }
 
   cleanStaleSingletonLock(dir);
-  const port = await findFreePort();
-  const cdpBaseUrl = `http://127.0.0.1:${port}`;
   const child = spawn(
     browser,
     [
-      `--remote-debugging-port=${port}`,
+      "--remote-debugging-port=0",
       "--remote-debugging-address=127.0.0.1",
       `--user-data-dir=${dir}`,
       "--no-first-run",
@@ -1434,30 +1449,21 @@ async function launchLoginWindow(opts) {
   );
   child.unref();
 
+  let endpoint;
   try {
-    const versionInfo = await waitForCdpEndpoint(cdpBaseUrl, 5000, child);
-    normalizeCleanUserAgent(versionInfo?.["User-Agent"]);
+    endpoint = await waitForCdpEndpoint(readNativeChromeEndpoint, 5000, child);
+    normalizeCleanUserAgent(endpoint.versionInfo["User-Agent"]);
+    rememberBrowser({ ...endpoint, pid: endpoint.pid || child.pid });
   } catch {
-    // Even if window takes >5s to initialize on first run, write endpoint optimistically.
+    // Chrome can take longer on its first launch. Discovery will read its port once it is ready.
   }
-
-  atomicWriteJson(endpointFilePath(), {
-    cdp_url: cdpBaseUrl,
-    port,
-    pid: child.pid || null,
-    headful: true,
-    profile_dir: dir,
-    started_at: new Date().toISOString(),
-    last_active_at: Date.now(),
-    active_requests: 0,
-  });
 
   process.stdout.write(
     `${JSON.stringify({
       ok: true,
       action: "login",
       browser,
-      cdp_url: cdpBaseUrl,
+      cdp_url: endpoint?.cdpBaseUrl || null,
       pid: child.pid || null,
       profile_dir: dir,
       url: opts.url,
@@ -1514,7 +1520,7 @@ async function ensureBrowserSession(opts, deadline) {
   if (opts.cdpUrl) {
     const cdpBaseUrl = opts.cdpUrl.replace(/\/+$/, "");
     const versionInfo = await waitForCdpEndpoint(
-      cdpBaseUrl,
+      () => probeCdpBaseUrl(cdpBaseUrl, 1000),
       Math.min(12000, Math.max(3000, deadline - Date.now())),
     );
     return {
@@ -1570,13 +1576,11 @@ async function ensureBrowserSession(opts, deadline) {
   mkdirSync(dir, { recursive: true });
   cleanStaleSingletonLock(dir);
 
-  const port = await findFreePort();
-  const cdpBaseUrl = `http://127.0.0.1:${port}`;
   const keepAlive = !opts.noKeepAlive && !opts.headful;
-  const cachedUa = readCachedCleanUserAgent();
 
   const chromeArgs = [
-    `--remote-debugging-port=${port}`,
+    // Chrome writes DevToolsActivePort only with this flag set to zero.
+    "--remote-debugging-port=0",
     "--remote-debugging-address=127.0.0.1",
     `--user-data-dir=${dir}`,
     "--no-first-run",
@@ -1593,10 +1597,9 @@ async function ensureBrowserSession(opts, deadline) {
     "--window-size=1280,900",
   ];
   if (!opts.headful) {
+    // Keep the browser-level UA intact so recovery can identify headless Chrome.
+    // Gemini task tabs apply their existing UA override before navigation.
     chromeArgs.push("--headless=new", "--no-startup-window");
-    if (cachedUa && !opts.quotaOnly) {
-      chromeArgs.push(`--user-agent=${cachedUa}`);
-    }
   }
   chromeArgs.push("about:blank");
 
@@ -1609,34 +1612,25 @@ async function ensureBrowserSession(opts, deadline) {
     chromeProc.unref();
   }
 
-  const versionInfo = await waitForCdpEndpoint(
-    cdpBaseUrl,
+  const endpoint = await waitForCdpEndpoint(
+    readNativeChromeEndpoint,
     Math.min(18000, Math.max(5000, deadline - Date.now())),
     chromeProc,
   );
-  normalizeCleanUserAgent(versionInfo?.["User-Agent"]);
+  const ownsBrowser = chromeProc.exitCode === null && (!endpoint.pid || endpoint.pid === chromeProc.pid);
+  if (opts.quotaOnly && endpoint.headful) return null;
+  normalizeCleanUserAgent(endpoint.versionInfo["User-Agent"]);
 
   if (keepAlive) {
-    atomicWriteJson(endpointFilePath(), {
-      cdp_url: cdpBaseUrl,
-      port,
-      pid: chromeProc.pid || null,
-      headful: false,
-      profile_dir: dir,
-      started_at: new Date().toISOString(),
-      last_active_at: Date.now(),
-      active_requests: 0,
-    });
-    spawnWatchdog(port, chromeProc.pid || 0);
+    rememberBrowser({ ...endpoint, pid: endpoint.pid || (ownsBrowser ? chromeProc.pid : null) });
+    if (ownsBrowser && !endpoint.headful) spawnWatchdog(endpoint.port, chromeProc.pid || 0);
   }
 
   return {
-    cdpBaseUrl,
-    versionInfo,
-    headful: Boolean(opts.headful),
-    keepAlive,
-    reusedWarm: false,
-    ownedProc: keepAlive ? null : chromeProc,
+    ...endpoint,
+    keepAlive: keepAlive || !ownsBrowser,
+    reusedWarm: !ownsBrowser,
+    ownedProc: !keepAlive && ownsBrowser ? chromeProc : null,
   };
 }
 
@@ -1770,7 +1764,7 @@ async function runAsk(opts) {
     }
 
     if (trackedActivity) {
-      updateEndpointActivity(-1);
+      updateEndpointActivity(-1, session.cdpBaseUrl);
       trackedActivity = false;
     }
 
@@ -1803,7 +1797,7 @@ async function runAsk(opts) {
   try {
     session = await ensureBrowserSession(opts, deadline);
     if (session.keepAlive) {
-      updateEndpointActivity(1);
+      updateEndpointActivity(1, session.cdpBaseUrl);
       trackedActivity = true;
     }
 
@@ -1818,7 +1812,7 @@ async function runAsk(opts) {
           : "正在初始化后台无头常驻 Gemini 网页通道…",
     });
 
-    cleanUa = normalizeCleanUserAgent(session.versionInfo?.["User-Agent"]);
+    cleanUa = normalizeCleanUserAgent(session.versionInfo?.["User-Agent"]) || readCachedCleanUserAgent();
     const useTemporaryChat = Boolean(opts.temporaryChat);
     const wantConversationUrl =
       !useTemporaryChat && isGeminiConversationUrl(opts.conversationUrl)

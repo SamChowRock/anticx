@@ -498,7 +498,8 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"review fin
         harness.write_text(
             "import { createHash } from 'node:crypto';\n"
             "import { spawn } from 'node:child_process';\n"
-            "import { existsSync, mkdirSync, writeFileSync } from 'node:fs';\n"
+            "import { once } from 'node:events';\n"
+            "import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';\n"
             "import { createServer } from 'node:net';\n"
             "import { join } from 'node:path';\n"
             "const prefDir = process.env.ANTICX_PREFERENCES_DIR;\n"
@@ -509,6 +510,8 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"review fin
             "let browserClosed = false;\n"
             "let quotaNavigated = false;\n"
             "let quotaTabClosed = false;\n"
+            "let missNextProbe = false;\n"
+            "let onProbe = () => {};\n"
             "const encodeWsText = (text) => {\n"
             "  const payload = Buffer.from(text, 'utf8');\n"
             "  const header = payload.length < 126\n"
@@ -540,6 +543,12 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"review fin
             "      const port = server.address().port;\n"
             "      let body = '{}';\n"
             "      if (firstLine.includes('/json/version')) {\n"
+            "        onProbe();\n"
+            "        if (missNextProbe) {\n"
+            "          missNextProbe = false;\n"
+            "          sock.end('HTTP/1.1 503 Service Unavailable\\r\\nContent-Length: 0\\r\\n\\r\\n');\n"
+            "          return;\n"
+            "        }\n"
             "        body = JSON.stringify({ 'User-Agent': 'Mozilla/5.0 HeadlessChrome/159.0.0.0', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/mock` });\n"
             "      } else if (firstLine.includes('/json/list')) {\n"
             "        body = JSON.stringify([{ id: 'tab-warm-1', type: 'page', url: 'https://gemini.google.com/app', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/tab-warm-1` }]);\n"
@@ -614,7 +623,8 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"review fin
             "const profile = join(prefDir, 'gemini-web-profile');\n"
             "mkdirSync(profile);\n"
             "writeFileSync(join(profile, 'Local State'), '{}');\n"
-            "writeFileSync(epFile, JSON.stringify({ cdp_url: `http://127.0.0.1:${port}`, port, pid: null, headful: false, profile_dir: profile }));\n"
+            "const endpoint = { cdp_url: `http://127.0.0.1:${port}`, port, pid: null, headful: false, profile_dir: profile, active_requests: 2 };\n"
+            "writeFileSync(epFile, JSON.stringify(endpoint));\n"
             "const runCmd = (...args) => new Promise((resolve) => {\n"
             "  const child = spawn(process.execPath, [script, ...args], { env: process.env });\n"
             "  let out = '', err = '';\n"
@@ -622,16 +632,46 @@ echo '{"type":"item.completed","item":{"type":"agent_message","text":"review fin
             "  child.stderr.on('data', (d) => err += d);\n"
             "  child.on('close', (code) => resolve({ code, out, err }));\n"
             "});\n"
+            "missNextProbe = true;\n"
+            "const transientStatus = JSON.parse((await runCmd('status')).out);\n"
+            "const savedAfterMiss = existsSync(epFile) ? JSON.parse(readFileSync(epFile, 'utf8')) : null;\n"
+            "let watchdogProbes = 0;\n"
+            "missNextProbe = true;\n"
+            "const watchdog = spawn(process.execPath, [script, 'watchdog', '--port', String(port), '--chrome-pid', String(process.pid)], {\n"
+            "  env: { ...process.env, ANTICX_GEMINI_WEB_IDLE_MS: '1200' }, stdio: 'ignore',\n"
+            "});\n"
+            "onProbe = () => { if (++watchdogProbes === 2) setTimeout(() => watchdog.kill(), 20); };\n"
+            "const watchdogTimeout = setTimeout(() => watchdog.kill(), 3000);\n"
+            "await once(watchdog, 'close');\n"
+            "clearTimeout(watchdogTimeout);\n"
+            "onProbe = () => {};\n"
+            "const savedAfterWatchdogMiss = existsSync(epFile) ? JSON.parse(readFileSync(epFile, 'utf8')) : null;\n"
+            "if (existsSync(epFile)) unlinkSync(epFile);\n"
+            "const nativePortFile = join(profile, 'DevToolsActivePort');\n"
+            "writeFileSync(nativePortFile, `${port}\\n/devtools/browser/old-browser\\n`);\n"
+            "const staleStatus = JSON.parse((await runCmd('status')).out);\n"
+            "if (existsSync(epFile)) unlinkSync(epFile);\n"
+            "writeFileSync(nativePortFile, `${port}\\n/devtools/browser/mock\\n`);\n"
             "const quotaRes = await runCmd('quota', '--timeout', '5');\n"
+            "const restoredEndpoint = existsSync(epFile) ? JSON.parse(readFileSync(epFile, 'utf8')) : null;\n"
             "const quotaCheck = { visited: quotaNavigated, closed: quotaTabClosed, untouched: !tempChatClicked && !pastedPrompt };\n"
             "const askRes = await runCmd('ask', '--prompt', '第一行\\n  第二行缩进');\n"
             "const stopRes = await runCmd('stop', '--headless-only');\n"
             "server.close();\n"
-            "console.log(JSON.stringify({ quotaRes, quotaCheck, askCode: askRes.code, askLines: askRes.out.trim().split('\\n').map(JSON.parse), hasPaste: pastedPrompt.includes('第二行缩进'), tempChatClicked, stopCode: stopRes.code, browserClosed, epRemoved: !existsSync(epFile) }));\n"
+            "console.log(JSON.stringify({ port, transientStatus, savedAfterMiss, watchdogProbes, savedAfterWatchdogMiss, staleStatus, restoredEndpoint, quotaRes, quotaCheck, askCode: askRes.code, askLines: askRes.out.trim().split('\\n').map(JSON.parse), hasPaste: pastedPrompt.includes('第二行缩进'), tempChatClicked, stopCode: stopRes.code, browserClosed, epRemoved: !existsSync(epFile) }));\n"
             "process.exit(0);\n",
             encoding="utf8",
         )
-        out = json.loads(self.command("node", str(harness), str(KIT / "gemini_web.mjs")).stdout)
+        result = self.command("node", str(harness), str(KIT / "gemini_web.mjs"), check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertIsNotNone(out["transientStatus"]["active_endpoint"])
+        self.assertIsNotNone(out["savedAfterMiss"])
+        self.assertEqual(out["savedAfterMiss"]["active_requests"], 2)
+        self.assertEqual(out["watchdogProbes"], 2)
+        self.assertEqual(out["savedAfterWatchdogMiss"], out["savedAfterMiss"])
+        self.assertIsNone(out["staleStatus"]["active_endpoint"])
+        self.assertEqual(out["restoredEndpoint"]["port"], out["port"])
         self.assertEqual(out["quotaRes"]["code"], 0)
         self.assertEqual(json.loads(out["quotaRes"]["out"])["status"], "ok")
         self.assertEqual(out["quotaCheck"], {"visited": True, "closed": True, "untouched": True})
