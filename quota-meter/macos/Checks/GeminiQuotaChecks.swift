@@ -43,8 +43,25 @@ struct GeminiQuotaChecks {
         let webText = "刚刚更新\n当前用量\ninfo\n已使用 8%\n重置时间：16:51\n每周限额\n重置时间：12月29日8:51\n已使用 4%"
         let web = GeminiQuota.readWebUsage(webText, now: screenshotTime)
         precondition(MenuBarEntry.entries(from: [.gemini: web], now: screenshotTime).last?.menuBarText == "G 5h 92% w 96%")
-        precondition(GeminiQuota.readWebUsage(webText.replacingOccurrences(of: "刚刚更新", with: "更新于 11 分钟前"),
-                                              now: screenshotTime).groups.isEmpty)
+        let outdatedWeb = GeminiQuota.readWebUsage(
+            webText.replacingOccurrences(of: "刚刚更新", with: "更新于 11 分钟前"), now: screenshotTime)
+        precondition(outdatedWeb.groups.isEmpty)
+        precondition(outdatedWeb.retryAfter != nil)
+        let loginWindow = GeminiQuota.webReading(status: "close_login_window", now: screenshotTime)
+        let transientFailure = GeminiQuota.webReading(status: "unavailable", now: screenshotTime)
+        precondition(loginWindow.retryAfter == GeminiQuota.loginWindowRetryDelay)
+        precondition(transientFailure.retryAfter != nil)
+        for failure in [loginWindow, transientFailure, outdatedWeb] {
+            let retried = GeminiQuota.retainingFreshWebWindows(failure, from: web, now: screenshotTime)
+            precondition(MenuBarEntry.entries(from: [.gemini: retried], now: screenshotTime).last?.menuBarText == "G 5h 92% w 96%")
+            precondition(retried.message == failure.message && retried.retryAfter == failure.retryAfter)
+            precondition(retried.groups.flatMap(\.windows).map(\.sourceUpdatedAt) == [screenshotTime, screenshotTime])
+            let expired = GeminiQuota.retainingFreshWebWindows(
+                failure, from: web, now: screenshotTime.addingTimeInterval(GeminiQuota.maximumLiveAge))
+            precondition(expired.groups.isEmpty)
+        }
+        let loginRequired = GeminiQuota.webReading(status: "login", now: screenshotTime)
+        precondition(loginRequired.action == .geminiWebLogin && loginRequired.retryAfter == nil)
         precondition(GeminiQuota.parse("Current usage 3000% used Weekly limit Loading").groups.isEmpty)
         precondition(GeminiQuota.parse("Current usage Loading Use AI credits 99% used").groups.isEmpty)
 

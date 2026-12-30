@@ -108,6 +108,7 @@ enum MenuBarStyle: String, CaseIterable, Identifiable {
 @MainActor
 final class QuotaStore: ObservableObject {
     private static let menuBarStyleKey = "menuBarStyle"
+    private static let geminiLoginWindowMessage = "已打开专用登录窗口，完成后关闭该窗口即可后台运行。"
 
     @Published private(set) var readings: [Provider: Reading] = [:]
     @Published private(set) var refreshing = false
@@ -140,6 +141,8 @@ final class QuotaStore: ObservableObject {
     private var notifiedTakeoverIDs = Set<String>()
     private var lastTakeoverMtime: Date?
     private var requestedNotificationAuth = false
+    private var geminiWebRetryAt: Date?
+    private var retryingGeminiWeb = false
     var onUpdate: (() -> Void)?
 
     init() {
@@ -195,10 +198,39 @@ final class QuotaStore: ObservableObject {
         reading.groups = windows.isEmpty ? [] : [QuotaGroup(name: "", windows: windows)]
         if !windows.contains(where: { !$0.isCached }) {
             reading.message = reading.message ?? "Gemini 读数已到期，等待刷新。"
-            if !geminiBackgroundQuota { reading.action = reading.action ?? .openGemini }
+            if geminiBackgroundQuota {
+                if geminiWebRetryAt == nil && !retryingGeminiWeb && !refreshing { geminiWebRetryAt = now }
+            } else {
+                reading.action = reading.action ?? .openGemini
+            }
         }
         readings[.gemini] = reading
         onUpdate?()
+    }
+
+    private func publishGeminiWebReading(_ reading: Reading) {
+        let now = Date.now
+        readings[.gemini] = GeminiQuota.retainingFreshWebWindows(reading, from: readings[.gemini], now: now)
+        if let delay = reading.retryAfter {
+            let retryAt = now.addingTimeInterval(delay)
+            geminiWebRetryAt = min(geminiWebRetryAt ?? retryAt, retryAt)
+        } else if !reading.groups.isEmpty && geminiWebRetryAt == nil && geminiWebMessage == Self.geminiLoginWindowMessage {
+            geminiWebMessage = nil
+        }
+    }
+
+    func retryGeminiWebIfDue(now: Date = .now) {
+        guard !refreshing, !retryingGeminiWeb, let retryAt = geminiWebRetryAt, now >= retryAt else { return }
+        geminiWebRetryAt = nil
+        guard geminiBackgroundQuota, GeminiQuota.readsInBackground else { return }
+        retryingGeminiWeb = true
+        Task {
+            let reading = await Task.detached { GeminiQuota.readWeb() }.value
+            retryingGeminiWeb = false
+            guard geminiBackgroundQuota, GeminiQuota.readsInBackground else { return }
+            publishGeminiWebReading(reading)
+            onUpdate?()
+        }
     }
 
     private func notifyTakeoverCompletions(_ items: [TakeoverItem]) {
@@ -234,6 +266,8 @@ final class QuotaStore: ObservableObject {
         let backgroundQuota = GeminiQuota.readsInBackground
         if geminiBackgroundQuota != backgroundQuota { readings[.gemini] = nil }
         geminiBackgroundQuota = backgroundQuota
+        let readGemini = !backgroundQuota || !retryingGeminiWeb
+        if readGemini { geminiWebRetryAt = nil }
         pollTakeovers()
         Task {
             let modelsTask = Task { @MainActor in
@@ -246,11 +280,15 @@ final class QuotaStore: ObservableObject {
                 onUpdate?()
             }
             await withTaskGroup(of: (Provider, Reading).self) { group in
-                for provider in Provider.allCases {
+                for provider in Provider.allCases where provider != .gemini || readGemini {
                     group.addTask { (provider, provider.read()) }
                 }
                 for await (provider, reading) in group {
-                    readings[provider] = reading
+                    if provider == .gemini && backgroundQuota {
+                        publishGeminiWebReading(reading)
+                    } else {
+                        readings[provider] = reading
+                    }
                     onUpdate?()
                 }
             }
@@ -403,7 +441,10 @@ final class QuotaStore: ObservableObject {
     func openGeminiWebLogin() {
         do {
             try GeminiWebOffload.openLoginWindow()
-            geminiWebMessage = "已打开专用登录窗口，完成后关闭该窗口即可后台运行。"
+            geminiWebMessage = Self.geminiLoginWindowMessage
+            if geminiBackgroundQuota {
+                geminiWebRetryAt = .now.addingTimeInterval(GeminiQuota.loginWindowRetryDelay)
+            }
         } catch {
             geminiWebMessage = error.localizedDescription
         }
@@ -452,7 +493,7 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return panel
     }()
     private var refreshTimer: Timer?
-    private var takeoverTimer: Timer?
+    private var statusTimer: Timer?
     private var appearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -478,14 +519,14 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         store.refresh()
         refreshTimer = Timer.scheduledTimer(timeInterval: 300, target: self, selector: #selector(refresh),
                                            userInfo: nil, repeats: true)
-        takeoverTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(pollTakeovers),
-                                            userInfo: nil, repeats: true)
+        statusTimer = Timer.scheduledTimer(timeInterval: 3, target: self, selector: #selector(pollStatus),
+                                          userInfo: nil, repeats: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         appearanceObservation?.invalidate()
         refreshTimer?.invalidate()
-        takeoverTimer?.invalidate()
+        statusTimer?.invalidate()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -499,9 +540,10 @@ final class QuotaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func refresh() { store.refresh() }
 
-    @objc private func pollTakeovers() {
+    @objc private func pollStatus() {
         store.pollTakeovers()
         store.expireGeminiWindows()
+        store.retryGeminiWebIfDue()
     }
 
     @objc private func togglePopover() {

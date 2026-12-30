@@ -5,6 +5,11 @@ enum GeminiQuota {
     static let bundleID = "com.google.GeminiMacOS"
     // Allow two polling intervals before treating Gemini's own timestamp as stale.
     static let maximumLiveAge: TimeInterval = 10 * 60
+    static let loginWindowRetryDelay: TimeInterval = 10
+    private static let webRetryDelay: TimeInterval = 30
+    private static let webUnavailable = Reading(message: "Gemini 网页用量暂时无法读取，将自动重试。",
+                                                retryAfter: webRetryDelay)
+    private static let webNodeRequired = Reading(message: "Gemini 网页后台刷新需要 Node.js 22 或更高版本。")
     private static let panelNames = [
         "usage limits", "usage",
         "用量限额", "用量限制", "使用限制", "使用量限制", "使用额度", "用量上限",
@@ -54,33 +59,47 @@ enum GeminiQuota {
         }
     }
 
-    private static func readWeb() -> Reading {
-        let unavailable = Reading(message: "Gemini 网页用量暂时无法读取，请稍后刷新。")
-        let nodeRequired = Reading(message: "Gemini 网页后台刷新需要 Node.js 22 或更高版本。")
-        guard let node = backgroundNode() else { return nodeRequired }
-        guard let runner = Bundle.main.url(forResource: "gemini_web", withExtension: "mjs") else { return unavailable }
+    static func readWeb() -> Reading {
+        guard let node = backgroundNode() else { return webNodeRequired }
+        guard let runner = Bundle.main.url(forResource: "gemini_web", withExtension: "mjs") else { return webUnavailable }
         guard let result = try? Command(node, [runner.path, "quota", "--timeout", "20"], timeout: 30).collect(),
               result.status == 0, let response = try? JSONDecoder().decode(WebResponse.self, from: result.data)
-        else { return unavailable }
-        switch response.status {
+        else { return webUnavailable }
+        return webReading(status: response.status, text: response.text)
+    }
+
+    static func webReading(status: String, text: String? = nil, now: Date = .now) -> Reading {
+        switch status {
         case "ok":
-            return response.text.map { readWebUsage($0) } ?? unavailable
+            return text.map { readWebUsage($0, now: now) } ?? webUnavailable
         case "login":
             return Reading(message: "请在专用 Chrome 窗口登录用于查询额度的 Google 账号，完成后关闭该窗口。",
                            action: .geminiWebLogin)
         case "close_login_window":
-            return Reading(message: "请关闭专用 Gemini 登录窗口，以便后台读取用量。")
+            return Reading(message: "请关闭专用 Gemini 登录窗口，关闭后会自动读取用量。",
+                           retryAfter: loginWindowRetryDelay)
         case "node_version":
-            return nodeRequired
+            return webNodeRequired
         default:
-            return unavailable
+            return webUnavailable
         }
     }
 
     static func readWebUsage(_ text: String, now: Date = .now) -> Reading {
         let windows = parse(text, now: now).groups.flatMap(\.windows).filter { $0.isCurrentGemini(at: now) }
-        guard !windows.isEmpty else { return Reading(message: "Gemini 网页尚未提供可确认的最新用量。") }
+        guard !windows.isEmpty else {
+            return Reading(message: "Gemini 网页尚未提供可确认的最新用量，将自动重试。", retryAfter: webRetryDelay)
+        }
         return Reading(groups: [QuotaGroup(name: "", windows: windows)])
+    }
+
+    static func retainingFreshWebWindows(_ reading: Reading, from previous: Reading?, now: Date = .now) -> Reading {
+        guard reading.retryAfter != nil, reading.groups.isEmpty else { return reading }
+        let windows = previous?.groups.flatMap(\.windows).filter { $0.isCurrentGemini(at: now) } ?? []
+        guard !windows.isEmpty else { return reading }
+        var result = reading
+        result.groups = [QuotaGroup(name: "", windows: windows)]
+        return result
     }
 
     private static func readPage() -> Reading {

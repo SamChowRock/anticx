@@ -88,6 +88,7 @@ struct Reading: Sendable {
     var groups: [QuotaGroup] = []
     var message: String? = nil
     var action: QuotaAction? = nil
+    var retryAfter: TimeInterval? = nil
 
     var lowestPercent: QuotaWindow? {
         groups.flatMap(\.windows)
